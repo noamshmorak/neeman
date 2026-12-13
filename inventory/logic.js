@@ -43,13 +43,15 @@ var LOGIC = (function () {
   /* input that looks like a product code (no spaces, letters and digits, up to 30) */
   const looksLikeCode = q => /^[A-Za-z0-9][A-Za-z0-9\-./]{0,29}$/.test(String(q ?? "").trim());
   /* key of a count line: encodeURIComponent never makes two different codes collide */
+  const MAX_QTY = 1e7; // a line's quantity is always below this, also after "add"
+  const EVENT_TYPES = ["restore", "catalog", "count-delete", "wipe"];
   const lineKey = (cid, code) => cid + "__" + encodeURIComponent(String(code));
   /* quantity typed by the worker: a number >= 0 (decimals allowed for weighed goods), else null */
   function parseQty(v) {
     let s = String(v ?? "").trim();
     if (/^\d{1,3}(,\d{3})+$/.test(s)) return null; // 1,000: a thousands separator, not a decimal comma
     s = s.replace(",", "."); if (!/^\d+(\.\d+)?$/.test(s)) return null;
-    const x = parseFloat(s); return isFinite(x) && x >= 0 && x < 1e7 ? Math.round(x * 1000) / 1000 : null;
+    const x = parseFloat(s); return isFinite(x) && x >= 0 && x < MAX_QTY ? Math.round(x * 1000) / 1000 : null;
   }
   /* mode "add": add to what was counted, "set": replace. Keeps the last 20 entries. */
   function applyQty(line, qty, mode, at) {
@@ -126,19 +128,36 @@ var LOGIC = (function () {
       if (c.status === "open" && open++) continue; // one open count at most
       out.counts[k] = { id: k, name: str(c.name, 200), branch: str(c.branch, 120), counter: str(c.counter, 120), startedAt: c.startedAt, status: c.status, ...(c.status === "closed" ? { closedAt: num(c.closedAt) || c.startedAt } : {}) };
     }
-    const okLine = (l, k) => isObj(l) && (k == null || l.id === k) && typeof l.id === "string" && !BAD_KEY.has(l.id) && l.id.length <= 300 && typeof l.countId === "string" && out.counts[l.countId] && typeof l.code === "string" && l.code.length <= 40 && num(l.qty) != null && l.qty >= 0 && l.qty < 1e7;
-    const cleanLine = l => ({ id: l.id, countId: l.countId, code: l.code, name: str(l.name, 200), isNew: l.isNew === true, qty: l.qty, first: num(l.first) || 0, at: num(l.at) || 0, by: str(l.by, 120),
-      log: (Array.isArray(l.log) ? l.log : []).filter(x => isObj(x) && num(x.qty) != null).slice(-20).map(x => ({ qty: x.qty, mode: x.mode === "add" ? "add" : "set", at: num(x.at) || 0 })) });
-    for (const [k, l] of Object.entries(d.db.lines)) if (okLine(l, k)) out.lines[k] = cleanLine(l);
-    for (const x of Array.isArray(d.db.deleted) ? d.db.deleted.slice(-2000) : []) if (isObj(x) && okLine(x.line, null)) out.deleted.push({ line: cleanLine(x.line), at: num(x.at) || 0, by: str(x.by, 120) });
+    // a line is stored under lineKey(countId, code) and nowhere else. Older versions built the key differently:
+    // such a line moves to its new key, and two lines of the same product are joined into one (quantities added).
+    const okLine = l => isObj(l) && typeof l.countId === "string" && !!out.counts[l.countId] && typeof l.code === "string" && l.code.length > 0 && l.code.length <= 40 && num(l.qty) != null && l.qty >= 0 && l.qty < MAX_QTY;
+    const cleanLog = log => (Array.isArray(log) ? log : []).filter(x => isObj(x) && num(x.qty) != null).slice(-20).map(x => ({ qty: x.qty, mode: x.mode === "add" ? "add" : "set", at: num(x.at) || 0 }));
+    const cleanLine = l => ({ id: lineKey(l.countId, l.code), countId: l.countId, code: l.code, name: str(l.name, 200), isNew: l.isNew === true, qty: l.qty, first: num(l.first) || 0, at: num(l.at) || 0, by: str(l.by, 120), log: cleanLog(l.log) });
+    const stats = { lines: 0, linesKept: 0, merged: 0, counts: Object.keys(d.db.counts).length, countsKept: Object.keys(out.counts).length, catRows: 0, catKept: 0 };
+    for (const l of Object.values(d.db.lines)) {
+      stats.lines++;
+      if (!okLine(l)) continue;
+      const c = cleanLine(l), have = out.lines[c.id];
+      if (!have) { out.lines[c.id] = c; stats.linesKept++; continue; }
+      const sum = Math.round((have.qty + c.qty) * 1000) / 1000;
+      if (sum >= MAX_QTY) continue;
+      have.qty = sum; have.first = Math.min(have.first || c.first, c.first || have.first); have.at = Math.max(have.at, c.at);
+      have.log = have.log.concat(c.log).sort((a, b) => a.at - b.at).slice(-20); have.name = have.name || c.name; stats.merged++; stats.linesKept++;
+    }
+    for (const x of Array.isArray(d.db.deleted) ? d.db.deleted.slice(-2000) : []) if (isObj(x) && okLine(x.line)) out.deleted.push({ line: cleanLine(x.line), at: num(x.at) || 0, by: str(x.by, 120) });
+    const events = (Array.isArray(d.db.events) ? d.db.events : []).filter(e => isObj(e) && EVENT_TYPES.includes(e.type)).slice(-500).map(e => ({ type: e.type, at: num(e.at) || 0, by: str(e.by, 120), detail: str(e.detail, 300) }));
     let cat = null;
     if (isObj(d.cat) && Array.isArray(d.cat.rows) && d.cat.rows.length <= 200000) {
+      stats.catRows = d.cat.rows.length;
       const rows = d.cat.rows.filter(r => isObj(r) && typeof r.code === "string" && r.code && r.code.length <= 40).map(r => ({ code: r.code, name: str(r.name, 200) }));
+      stats.catKept = rows.length;
       if (rows.length) cat = { fname: str(d.cat.fname, 200), at: num(d.cat.at) || 0, rows };
     }
-    return { db: { settings: out.settings, counts: Object.assign({}, out.counts), lines: Object.assign({}, out.lines), deleted: out.deleted }, cat };
+    return { db: { settings: out.settings, counts: Object.assign({}, out.counts), lines: Object.assign({}, out.lines), deleted: out.deleted, events }, cat, stats };
   }
+  /* how many lines, counts or catalog rows the check removed (joined duplicates are not "removed") */
+  const dropped = s => (s.lines - s.linesKept) + (s.counts - s.countsKept) + (s.catRows - s.catKept);
 
-  return { matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
+  return { MAX_QTY, EVENT_TYPES, dropped, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
 })();
 if (typeof module !== "undefined") module.exports = LOGIC;

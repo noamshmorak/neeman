@@ -1,5 +1,5 @@
-# הספריות והגופנים של התוכנה: גרסה, מקור ו-SHA-256. הבדיקה test/logic.test.js משווה. כל שינוי כאן = להעלות את CACHE ב-sw.js לגרסה שבשורה VERSION.
-VERSION 2026-12-14
+# הספריות והגופנים של התוכנה: גרסה, מקור ו-SHA-256. הבדיקה test/logic.test.js משווה. כל שינוי כאן = לחשב מחדש את VERSION ולהעתיק אותו ל-CACHE ב-sw.js.
+VERSION c0c66896ca5c  (12 התווים הראשונים של sha256 של שורות הטביעה למטה, מחוברות בשורה חדשה. sw.js משתמש באותה גרסה)
 cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41  lib/xlsx.full.min.js  xlsx 0.20.3 https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
 e6551fcdc32f09d6853b2c5126d18d01d9447e0da618a41a11ebeee0f6c20d54  lib/jspdf.umd.min.js  jspdf 4.2.1 npm
 3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6  lib/zxing.min.js  @zxing/library 0.23.0 npm (umd/index.min.js)

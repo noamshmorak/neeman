@@ -1,7 +1,7 @@
 "use strict";
 /* the app must not run inside another site's frame (clickjacking) */
 if (window.top !== window.self) { document.documentElement.innerHTML = ""; throw new Error("framed"); }
-const { esc, norm, digits, buildIndex, lookup, searchNames, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows } = LOGIC;
+const { MAX_QTY, dropped, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows } = LOGIC;
 const $ = (s, r = document) => r.querySelector(s);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const TZ = "Asia/Jerusalem";
@@ -9,29 +9,49 @@ const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "nume
 const fmtDate = t => new Date(t).toLocaleString("he-IL", { timeZone: TZ, day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 function toast(msg) { document.querySelectorAll(".toast").forEach(t => t.remove()); const t = document.createElement("div"); t.className = "toast"; t.setAttribute("role", "status"); t.setAttribute("aria-live", "polite"); t.textContent = msg; document.body.append(t); setTimeout(() => t.remove(), 2600); }
 const MAX_CAT_BYTES = 20 * 1024 * 1024, MAX_BAK_BYTES = 30 * 1024 * 1024, BACKUP_DAYS = 7;
+const QUOTA_CHARS = 5e6, FULL_MSG = "הזיכרון של הדפדפן מלא, ולא נשמר. הורד גיבוי ומחק ספירה ישנה (לשונית ספירה ← ספירות קודמות ← מחק).";
 
 /* ---------- storage on this device ---------- */
-const DBKEY = "neeman-inventory-db-v1", CATKEY = "neeman-inventory-cat-v1";
-const EMPTY = () => ({ settings: { business: "", branch: "", counter: "", continuous: false, pdfSort: "name", lastBackupAt: 0 }, counts: {}, lines: {}, deleted: [] });
+const DBKEY = "neeman-inventory-db-v1", CATKEY = "neeman-inventory-cat-v1", BROKENKEY = "neeman-inventory-broken";
+const EMPTY = () => ({ settings: { business: "", branch: "", counter: "", continuous: false, pdfSort: "name", lastBackupAt: 0 }, counts: {}, lines: {}, deleted: [], events: [] });
 let DB = EMPTY(), CAT = null; // CAT = { fname, at, rows:[{code,name}] }
-let IDX = new Map(), loadProblem = "";
-/* stored data goes through the same check as a backup file: broken data never stops the app */
+let IDX = new Map(), loadProblem = "", catChars = 0;
+/* damaged data that could not be put aside (no room): nothing is saved until it is downloaded, so it is never lost */
+let brokenRaw = null;
+function keepBroken(raw) { try { if (localStorage.getItem(BROKENKEY) !== raw) localStorage.setItem(BROKENKEY, raw); return true; } catch (e) { return false; } }
+/* stored data goes through the same check as a backup file: broken data never stops the app, and is never thrown away silently */
 function load() {
-  loadProblem = "";
-  try {
-    const rd = localStorage.getItem(DBKEY), rc = localStorage.getItem(CATKEY);
-    let d = null, c = null; try { d = rd ? JSON.parse(rd) : null; } catch (e) {} try { c = rc ? JSON.parse(rc) : null; } catch (e) {}
-    const v = validateBackup({ app: "neeman-inventory", db: d || EMPTY(), cat: c });
-    if ((rd && !d) || (rd && !v)) { localStorage.setItem("neeman-inventory-broken-" + Date.now(), rd); loadProblem = "המידע השמור בטלפון היה פגום. שמרתי עותק שלו בצד והתחלתי מחדש. אם יש לך גיבוי, שחזר אותו בהגדרות."; }
-    DB = v ? { ...EMPTY(), ...v.db, settings: { ...EMPTY().settings, ...v.db.settings } } : EMPTY();
-    CAT = v ? v.cat : null;
-    IDX = CAT ? buildIndex(CAT.rows) : new Map();
-  } catch (e) { DB = EMPTY(); CAT = null; IDX = new Map(); loadProblem = "לא הצלחתי לקרוא את המידע השמור. אם יש לך גיבוי, שחזר אותו בהגדרות."; }
+  loadProblem = ""; brokenRaw = null;
+  let rd = null, rc = null;
+  try { rd = localStorage.getItem(DBKEY); rc = localStorage.getItem(CATKEY); } catch (e) {}
+  let d = null, c = null; try { d = rd ? JSON.parse(rd) : null; } catch (e) {} try { c = rc ? JSON.parse(rc) : null; } catch (e) {}
+  let v = null; try { v = validateBackup({ app: "neeman-inventory", db: d || EMPTY(), cat: c }); } catch (e) {}
+  const lost = v ? dropped(v.stats) : 0;
+  const bad = (rd && (!d || !v)) || (rc && !(v && v.cat)) || lost > 0;
+  DB = v ? { ...EMPTY(), ...v.db, settings: { ...EMPTY().settings, ...v.db.settings } } : EMPTY();
+  CAT = v ? v.cat : null;
+  IDX = CAT ? buildIndex(CAT.rows) : new Map(); catChars = rc && CAT ? rc.length : 0;
+  if (bad) {
+    const raw = JSON.stringify({ app: "neeman-inventory-broken", db: rd, cat: rc });
+    if (keepBroken(raw)) {
+      loadProblem = d && v && lost ? `${lost} פריטים פגומים הוסרו מהמידע השמור. עותק של המידע המקורי נשמר בצד (הגדרות ← גיבוי).` : "המידע השמור בטלפון היה פגום. עותק שלו נשמר בצד (הגדרות ← גיבוי), ומה שהיה תקין נשאר. אם יש לך גיבוי, אפשר לשחזר אותו.";
+      save(); saveCat();
+    } else { brokenRaw = raw; loadProblem = "המידע השמור בטלפון פגום, ואין מקום לשמור עותק שלו. הורד אותו לפני שממשיכים, כדי שלא יאבד."; }
+  } else if (v && v.stats.merged) save(); // lines of an older version moved to their new keys
 }
-function save() { try { localStorage.setItem(DBKEY, JSON.stringify(DB)); return true; } catch (e) { toast("הזיכרון של הדפדפן מלא, ולא נשמר. הורד גיבוי ומחק ספירות ישנות."); return false; } }
-function saveCat() { try { if (CAT) localStorage.setItem(CATKEY, JSON.stringify(CAT)); else localStorage.removeItem(CATKEY); return true; } catch (e) { toast("הקטלוג גדול מדי לזיכרון של הדפדפן, ולא נשמר."); return false; } }
+function save() {
+  if (brokenRaw) { toast("קודם הורד את המידע הפגום (הכפתור בראש המסך)."); return false; }
+  try { localStorage.setItem(DBKEY, JSON.stringify(DB)); return true; } catch (e) { toast(FULL_MSG); return false; }
+}
+function saveCat() {
+  if (brokenRaw) { toast("קודם הורד את המידע הפגום (הכפתור בראש המסך)."); return false; }
+  try { if (CAT) { const t = JSON.stringify(CAT); localStorage.setItem(CATKEY, t); catChars = t.length; } else { localStorage.removeItem(CATKEY); catChars = 0; } return true; } catch (e) { toast("הקטלוג גדול מדי לזיכרון של הדפדפן, ולא נשמר. מחק ספירות ישנות ונסה שוב."); return false; }
+}
 /* change DB, save, and undo the change in memory when saving failed. Returns true when saved. */
 function commit(change) { const before = JSON.stringify(DB); change(); if (save()) return true; DB = JSON.parse(before); return false; }
+function logEvent(type, detail) { (DB.events ||= []).push({ type, at: Date.now(), by: DB.settings.counter || "", detail: String(detail || "").slice(0, 300) }); DB.events = DB.events.slice(-500); }
+/* how full the browser's storage is, roughly (about 5 million characters for each site address) */
+const usedPct = () => { let other = 0; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k !== DBKEY && k !== CATKEY) other += (localStorage.getItem(k) || "").length + k.length; } } catch (e) {} return Math.round((JSON.stringify(DB).length + catChars + other) / QUOTA_CHARS * 100); };
 const openCount = () => Object.values(DB.counts).find(c => c.status === "open") || null;
 const linesOf = cid => Object.values(DB.lines).filter(l => l.countId === cid);
 try { navigator.storage?.persist?.(); } catch (e) {}
@@ -58,12 +78,13 @@ addEventListener("hashchange", route);
 function go(v) { if (location.hash !== "#" + v) location.hash = v; else route(); }
 function render() {
   const s = DB.settings; $("#hdr").textContent = [s.business, s.branch].filter(Boolean).join(" · ");
-  const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
+  const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}${brokenRaw ? `<div class="row" style="margin-top:8px"><button class="btn mini" data-a="dlbroken">הורד את המידע הפגום</button></div>` : ""}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
   $("#view").innerHTML = top + ({ count: vCount, list: vList, summary: vSummary, setup: vSetup })[view]();
   after[view]?.();
 }
 const after = {};
 const backupDue = () => (Object.keys(DB.lines).length > 0) && Date.now() - (DB.settings.lastBackupAt || 0) > BACKUP_DAYS * 864e5;
+const fullNote = () => { const p = usedPct(); return p >= 70 ? `<div class="note warn">הזיכרון של הדפדפן מלא ב-${p}% בערך. כדי שהספירה לא תיעצר, הורד גיבוי ומחק ספירות ישנות (למטה, ספירות קודמות ← מחק).</div>` : ""; };
 const backupNote = () => backupDue() ? `<div class="note warn">${DB.settings.lastBackupAt ? `עברו יותר מ-${BACKUP_DAYS} ימים מהגיבוי האחרון.` : "עוד לא הורדת גיבוי."} כל המידע נמצא רק בטלפון הזה.<div class="row" style="margin-top:8px"><button class="btn mini" data-a="backup">הורד גיבוי עכשיו</button></div></div>` : "";
 
 /* ---------- COUNT ---------- */
@@ -75,7 +96,7 @@ function vCount() {
   if (!c) return `<div class="panel"><h2>ספירת מלאי</h2>
     ${noCat ? `<div class="note warn">עוד לא נטען קטלוג הקופה. אפשר לספור גם בלעדיו, אבל אז צריך להקליד שם לכל מוצר. טוענים אותו פעם אחת בלשונית <a href="#setup">הגדרות</a>.</div>` : `<div class="note">קטלוג הקופה טעון: ${CAT.rows.length.toLocaleString("he-IL")} מוצרים.</div>`}
     <label class="fld">שם הספירה<input id="cName" class="in" maxlength="120" value="${esc([DB.settings.branch, today()].filter(Boolean).join(" "))}"></label>
-    <button class="btn primary big" data-a="start">התחל ספירה חדשה</button></div>${backupNote()}${prevCountsPanel()}`;
+    <button class="btn primary big" data-a="start">התחל ספירה חדשה</button></div>${fullNote()}${backupNote()}${prevCountsPanel()}`;
   const L = linesOf(c.id), T = totals(L);
   const recent = L.slice().sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 10);
   const msg = SC.msg ? `<div class="note ${SC.msgKind}">${esc(SC.msg)}${SC.pendingCode ? `<div class="row" style="margin-top:8px"><button class="btn mini" data-a="forcenew">${esc(SC.pendingLabel || "הוסף כמוצר חדש")}</button></div>` : ""}</div>` : "";
@@ -88,7 +109,7 @@ function vCount() {
     <label class="switch"><input type="checkbox" id="cont" ${DB.settings.continuous ? "checked" : ""}> סריקה רציפה: אחרי שמירה המצלמה נפתחת שוב</label>
     ${noCat ? `<div class="note warn">אין קטלוג קופה, לכן כל מוצר ייכנס כמוצר חדש עם שם שתקליד.</div>` : ""}
     ${msg}${choices}
-  </div>${backupNote()}
+  </div>${fullNote()}${backupNote()}
   <div class="panel"><div class="row between"><h3>נספרו לאחרונה</h3><a href="#list" class="small">לכל הרשימה</a></div>
     ${recent.length ? linesList(recent) : `<p class="muted">עוד לא נספר שום מוצר. סרוק ברקוד כדי להתחיל.</p>`}</div>`;
 }
@@ -98,7 +119,7 @@ function linesList(L, locked) {
 function prevCountsPanel() {
   const closed = Object.values(DB.counts).filter(c => c.status === "closed").sort((a, b) => b.closedAt - a.closedAt);
   if (!closed.length) return "";
-  return `<div class="panel"><h3>ספירות קודמות</h3><div class="list">${closed.map(c => { const T = totals(linesOf(c.id)); return `<div class="li click" data-a="viewcount" data-c="${esc(c.id)}"><div class="nm"><b>${esc(c.name)}</b><span class="small muted">נסגרה ${esc(fmtDate(c.closedAt))} · ${T.items} מוצרים · סך הכמויות ${fmtQty(T.units)}</span></div></div>`; }).join("")}</div></div>`;
+  return `<div class="panel"><h3>ספירות קודמות</h3><div class="list">${closed.map(c => { const T = totals(linesOf(c.id)); return `<div class="li click" data-a="viewcount" data-c="${esc(c.id)}"><div class="nm"><b>${esc(c.name)}</b><span class="small muted">נסגרה ${esc(fmtDate(c.closedAt))} · ${T.items} מוצרים · סך הכמויות ${fmtQty(T.units)}</span></div><button class="btn mini danger" data-a="delcount" data-c="${esc(c.id)}">מחק</button></div>`; }).join("")}</div></div>`;
 }
 after.count = () => { const q = $("#q"); if (q && !$(".modal-bg")) q.focus(); };
 function startCount() {
@@ -117,12 +138,14 @@ function handleInput(raw) {
   if (/^[\d\s-]+$/.test(q)) {
     const code = digits(q);
     if (!code) return render();
+    if (code.length > 40) { SC.msg = "זה לא נראה כמו ברקוד (יותר מ-40 ספרות). סרוק שוב."; SC.msgKind = "bad"; return render(); }
     if (hasCat) {
       const L = lookup(IDX, code);
       if (L.i >= 0) return openCard({ code: CAT.rows[L.i].code, name: CAT.rows[L.i].name });
       if (L.ambiguous) { SC.choices = L.ambiguous.slice(0, 8); SC.msg = `הברקוד ${code} מתאים ליותר ממוצר אחד בקטלוג. בחר את הנכון:`; return render(); }
       if (L.invalid) { SC.msg = `הקריאה ${code} לא תקינה (ספרת הביקורת לא מתאימה). סרוק שוב או הקלד את הברקוד.`; SC.msgKind = "bad"; SC.pendingCode = code; SC.pendingLabel = "זה נכון, הוסף כמוצר חדש"; return render(); }
     }
+    if (!hasCat && barcodeForms(code).invalid) { SC.msg = `הקריאה ${code} לא תקינה (ספרת הביקורת לא מתאימה). סרוק שוב או הקלד את הברקוד.`; SC.msgKind = "bad"; SC.pendingCode = code; SC.pendingLabel = "זה נכון, הוסף כמוצר חדש"; return render(); }
     return openCard({ code, name: "", isNew: true });
   }
   if (hasCat) SC.choices = searchNames(CAT.rows, q);
@@ -137,8 +160,9 @@ function handleInput(raw) {
 let CARD = null;
 function openCard(p, editKey) {
   const c = openCount(); if (!c) return;
-  const key = editKey || lineKey(c.id, p.code);
-  const ex = DB.lines[key] || null;
+  let key = editKey || lineKey(c.id, p.code);
+  const ex = DB.lines[key] || (!editKey && linesOf(c.id).find(l => l.code === String(p.code))) || null;
+  if (ex) key = ex.id;
   CARD = { key, code: ex ? ex.code : String(p.code).slice(0, 40), name: ex ? ex.name : p.name, isNew: ex ? !!ex.isNew : !!p.isNew, ex, mode: ex ? (editKey ? "set" : "add") : "set", edit: !!editKey };
   if (view !== "count" && !editKey) go("count");
   drawCard();
@@ -187,7 +211,8 @@ function saveCard() {
   const cur = DB.lines[C.key] || C.ex; // the stored line, in case it changed while the card was open
   const base = cur || { id: C.key, countId: c.id, code: C.code, name: C.name, isNew: !!C.isNew, first: now, by: DB.settings.counter || "" };
   const line = applyQty(base, q, cur ? C.mode : "set", now);
-  if (!commit(() => { DB.lines[C.key] = line; })) return err("לא נשמר: הזיכרון של הדפדפן מלא. הורד גיבוי ומחק ספירות ישנות.");
+  if (!(line.qty < MAX_QTY)) return err("הכמות גדולה מדי.");
+  if (!commit(() => { DB.lines[C.key] = line; })) return err(brokenRaw ? "לא נשמר: קודם הורד את המידע הפגום (בראש המסך)." : "לא נשמר: " + FULL_MSG);
   toast(`נשמר: ${line.name || line.code} – ${fmtQty(line.qty)}`);
   try { navigator.vibrate?.(40); } catch (e) {}
   const again = fromCamera && DB.settings.continuous && !C.edit;
@@ -263,7 +288,7 @@ function vSummary() {
     <button class="btn primary big" data-a="pdf" data-c="${esc(c.id)}">הורד PDF</button>
     ${canShareFiles() ? `<button class="btn big" data-a="sharepdf" data-c="${esc(c.id)}">שתף PDF (וואטסאפ ועוד)</button>` : ""}
     <div class="row"><button class="btn" data-a="xlsx" data-c="${esc(c.id)}" style="flex:1">הורד אקסל</button>${CAT && CAT.rows.length ? `<button class="btn" data-a="missing" data-c="${esc(c.id)}" style="flex:1">אקסל של מה שלא נספר</button>` : ""}</div>
-    ${closed ? `<div class="note">הספירה סגורה ואי אפשר לשנות אותה.</div>` : `<button class="btn danger" data-a="close" data-c="${esc(c.id)}">סגור ספירה</button><p class="small muted" style="margin:0">אחרי סגירה אי אפשר לשנות כמויות. הספירה נשמרת ואפשר להוריד אותה שוב.</p>`}
+    ${closed ? `<div class="note">הספירה סגורה ואי אפשר לשנות אותה.</div><button class="btn danger" data-a="delcount" data-c="${esc(c.id)}">מחק את הספירה הזו</button>` : `<button class="btn danger" data-a="close" data-c="${esc(c.id)}">סגור ספירה</button><p class="small muted" style="margin:0">אחרי סגירה אי אפשר לשנות כמויות. הספירה נשמרת ואפשר להוריד אותה שוב.</p>`}
   </div>
   ${closed && L.length ? `<div class="panel"><h3>השורות</h3>${linesList(sortLines(L, "name"), true)}</div>` : ""}`;
 }
@@ -290,6 +315,8 @@ function countXlsx(c) {
   // every change of a quantity and every deleted line, so a count can be checked afterwards
   const log = [["מק\"ט", "שם המוצר", "מתי", "פעולה", "כמות שהוקלדה"]];
   for (const l of sortLines(L, "scan")) for (const x of l.log || []) log.push([l.code, l.name, fmtDate(x.at), x.mode === "add" ? "הוספה" : "קביעה", x.qty]);
+  const EV = { restore: "שחזור מגיבוי", catalog: "קטלוג חדש", "count-delete": "מחיקת ספירה", wipe: "מחיקת הכל" };
+  for (const e of DB.events || []) log.push(["", "", fmtDate(e.at), EV[e.type] || e.type, e.detail + (e.by ? " (" + e.by + ")" : "")]);
   const del = [["מק\"ט", "שם המוצר", "כמות לפני המחיקה", "נמחק ב", "על ידי"]];
   for (const x of (DB.deleted || []).filter(x => x.line.countId === c.id)) del.push([x.line.code, x.line.name, x.line.qty, fmtDate(x.at), x.by]);
   saveXlsx(`ספירת-מלאי-${safeName(c.branch || c.name)}-${today()}.xlsx`, [["ספירה", rows], ["שינויים", log], ["נמחקו", del]]);
@@ -364,10 +391,12 @@ function vSetup() {
     <button class="btn primary" data-a="savesettings">שמור פרטים</button></div>
   ${catPanel}
   <div class="panel"><h2>גיבוי</h2>
-    <p class="small muted" style="margin:0">כל המידע נשמר רק בטלפון הזה. כדאי להוריד גיבוי מדי פעם.${s.lastBackupAt ? ` הגיבוי האחרון: ${esc(fmtDate(s.lastBackupAt))}.` : ""}</p>
+    <p class="small muted" style="margin:0">כל המידע נשמר רק בטלפון הזה. כדאי להוריד גיבוי מדי פעם.${s.lastBackupAt ? ` הגיבוי האחרון: ${esc(fmtDate(s.lastBackupAt))}.` : ""} המידע תופס בערך ${usedPct()}% מהמקום בדפדפן.</p>
+    ${hasBroken() ? `<div class="note warn">יש עותק של מידע פגום שנשמר בצד.<div class="row" style="margin-top:8px"><button class="btn mini" data-a="dlbroken">הורד עותק פגום</button><button class="btn mini danger" data-a="delbroken">מחק עותק פגום</button></div></div>` : ""}
     <div class="row"><button class="btn" data-a="backup" style="flex:1">הורד גיבוי</button><button class="btn" data-a="restore" style="flex:1">שחזר מגיבוי</button></div>
     <button class="btn danger" data-a="wipe">מחק את כל המידע</button></div>`;
 }
+const hasBroken = () => { try { return !!localStorage.getItem(BROKENKEY); } catch (e) { return false; } };
 function catMapPanel() {
   const st = catMap, head = st.rows[st.headerRow] || [];
   const opts = sel => `<option value="-1">— אין —</option>` + head.map((h, i) => `<option value="${i}" ${i === sel ? "selected" : ""}>עמודה ${i + 1}: ${esc(String(h).slice(0, 24))}</option>`).join("");
@@ -396,7 +425,15 @@ async function readCatFile(file) {
       const wb = XLSX.read(text.replace(/^﻿/, ""), { type: "string", raw: true });
       rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
     } else {
-      const wb = XLSX.read(buf, { type: "array" }), sh = wb.Sheets[wb.SheetNames[0]];
+      const b = new Uint8Array(buf.slice(0, 4));
+      const zip = b[0] === 0x50 && b[1] === 0x4b, ole = b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0;
+      if (!zip && !ole) return toast("זה לא קובץ אקסל. ייצא מהקופה קובץ xlsx או CSV.");
+      const wb = XLSX.read(buf, { type: "array", dense: true, sheetRows: 200002 }), sh = wb.Sheets[wb.SheetNames[0]];
+      if (!sh || !sh["!ref"]) return toast("הקובץ ריק.");
+      // a file can declare a huge area (A1:XFD1048576) with almost nothing in it: read only the cells that are really there
+      const data = sh["!data"] || [], r = XLSX.utils.decode_range(sh["!ref"]);
+      r.e.r = Math.min(r.e.r, data.length - 1, 200001); r.e.c = Math.min(r.e.c, data.reduce((m, row) => Math.max(m, row ? row.length - 1 : 0), 0), 49);
+      sh["!ref"] = XLSX.utils.encode_range(r);
       const raw = XLSX.utils.sheet_to_json(sh, { header: 1, raw: true, defval: "" }), fmt = XLSX.utils.sheet_to_json(sh, { header: 1, raw: false, defval: "" });
       rows = raw.map((r, i) => r.map((v, j) => pickCell(v, fmt[i]?.[j]))); // a number shown as 00123 keeps its zeros
     }
@@ -412,21 +449,26 @@ function applyCatalog() {
   if (!rows.length) return toast("לא נמצאו מוצרים בעמודה שנבחרה.");
   const old = CAT; CAT = { fname: catMap.fname, at: Date.now(), rows };
   if (!saveCat()) { CAT = old; return; }
+  commit(() => logEvent("catalog", `${catMap.fname}: ${rows.length} מוצרים`));
   IDX = buildIndex(CAT.rows); catMap = null; toast(`הקטלוג נשמר: ${rows.length.toLocaleString("he-IL")} מוצרים`); render();
 }
-function backup(silentName) {
+/* returns true only when the person says the file was saved (a download can fail or be cancelled, mostly on iPhone) */
+function backup(name) {
   const data = JSON.stringify({ app: "neeman-inventory", v: 1, at: Date.now(), db: DB, cat: CAT });
-  download(new Blob([data], { type: "application/json" }), silentName || `גיבוי-ספירת-מלאי-${today()}.json`);
-  commit(() => { DB.settings.lastBackupAt = Date.now(); });
+  download(new Blob([data], { type: "application/json" }), name || `גיבוי-ספירת-מלאי-${today()}.json`);
+  if (!confirm("קובץ הגיבוי ירד ונשמר בטלפון?")) return false;
+  if (!brokenRaw) commit(() => { DB.settings.lastBackupAt = Date.now(); });
+  return true;
 }
 async function restore(file) {
   if (file.size > MAX_BAK_BYTES) return toast("הקובץ גדול מדי לגיבוי של ספירת מלאי.");
   let v = null; try { v = validateBackup(JSON.parse(await file.text())); } catch (e) {}
   if (!v) return toast("זה לא קובץ גיבוי תקין של ספירת מלאי. שום דבר לא השתנה.");
   if (!confirm("השחזור מחליף את כל המידע שבטלפון הזה במידע מהגיבוי. לפני כן יורד גיבוי של המצב הנוכחי. להמשיך?")) return;
-  if (Object.keys(DB.lines).length || CAT) backup(`גיבוי-לפני-שחזור-${today()}.json`);
+  if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-שחזור-${today()}.json`)) return toast("השחזור בוטל, כי הגיבוי של המצב הנוכחי לא נשמר.");
   const oldDB = DB, oldCAT = CAT;
   DB = { ...EMPTY(), ...v.db, settings: { ...EMPTY().settings, ...v.db.settings } }; CAT = v.cat;
+  logEvent("restore", `${file.name}: ${Object.keys(DB.counts).length} ספירות, ${Object.keys(DB.lines).length} שורות`);
   if (!save() || !saveCat()) { DB = oldDB; CAT = oldCAT; save(); saveCat(); return toast("השחזור לא הצליח (אין מקום בזיכרון). המידע הקודם נשאר."); }
   IDX = CAT ? buildIndex(CAT.rows) : new Map(); loadProblem = ""; toast("השחזור הושלם"); go("count");
 }
@@ -446,6 +488,20 @@ document.addEventListener("click", async e => {
     if (l && confirm(`למחוק את "${l.name || l.code}" מהספירה?`) && commit(() => { (DB.deleted ||= []).push({ line: l, at: Date.now(), by: DB.settings.counter || "" }); DB.deleted = DB.deleted.slice(-2000); delete DB.lines[l.id]; })) { toast("נמחק"); render(); }
   }
   else if (a === "viewcount") { viewCountId = b.dataset.c; go("summary"); }
+  else if (a === "delcount") {
+    const c = DB.counts[b.dataset.c]; if (!c || c.status !== "closed") return;
+    if (!confirm(`למחוק את הספירה "${c.name}" ואת כל השורות שלה? לפני כן יורד גיבוי.`)) return;
+    if (!backup(`גיבוי-לפני-מחיקת-ספירה-${today()}.json`)) return toast("המחיקה בוטלה, כי הגיבוי לא נשמר.");
+    const n = linesOf(c.id).length;
+    if (commit(() => { for (const l of linesOf(c.id)) delete DB.lines[l.id]; DB.deleted = (DB.deleted || []).filter(x => x.line.countId !== c.id); delete DB.counts[c.id]; logEvent("count-delete", `${c.name}: ${n} שורות`); })) { if (viewCountId === c.id) viewCountId = null; toast("הספירה נמחקה"); go("count"); render(); }
+  }
+  else if (a === "dlbroken") {
+    let raw = brokenRaw; if (!raw) try { raw = localStorage.getItem(BROKENKEY); } catch (err) {}
+    if (!raw) return;
+    download(new Blob([raw], { type: "application/json" }), `מידע-פגום-ספירת-מלאי-${today()}.json`);
+    if (brokenRaw && confirm("הקובץ ירד ונשמר בטלפון?")) { brokenRaw = null; loadProblem = "המידע הפגום ירד. התוכנה ממשיכה עם מה שהיה תקין."; save(); saveCat(); render(); }
+  }
+  else if (a === "delbroken") { if (confirm("למחוק את העותק של המידע הפגום? אי אפשר לשחזר אותו אחר כך.")) { try { localStorage.removeItem(BROKENKEY); } catch (err) {} render(); } }
   else if (a === "pdf" || a === "sharepdf") {
     const c = DB.counts[b.dataset.c]; if (!c) return; b.disabled = true; const t = b.textContent; b.textContent = "מכין את הקובץ…";
     try {
@@ -469,9 +525,15 @@ document.addEventListener("click", async e => {
   else if (a === "catapply") applyCatalog();
   else if (a === "catcancel") { catMap = null; render(); }
   else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.")) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else CAT = old; } }
-  else if (a === "backup") { backup(); render(); }
+  else if (a === "backup") { if (backup()) toast("הגיבוי נשמר"); render(); }
   else if (a === "restore") $("#fBak").click();
-  else if (a === "wipe") { const w = prompt('כדי למחוק את כל הספירות, הקטלוג וההגדרות, הקלד את המילה "מחק":'); if (w && w.trim() === "מחק") { DB = EMPTY(); CAT = null; IDX = new Map(); try { localStorage.removeItem(DBKEY); localStorage.removeItem(CATKEY); } catch (err) {} toast("כל המידע נמחק"); go("count"); } }
+  else if (a === "wipe") {
+    const w = prompt('כדי למחוק את כל הספירות, הקטלוג וההגדרות, הקלד את המילה "מחק":'); if (!w || w.trim() !== "מחק") return;
+    if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-מחיקה-${today()}.json`)) return toast("המחיקה בוטלה, כי הגיבוי לא נשמר.");
+    DB = EMPTY(); CAT = null; IDX = new Map(); brokenRaw = null; loadProblem = ""; catChars = 0;
+    try { for (const k of Object.keys(localStorage)) if (k.startsWith("neeman-inventory-")) localStorage.removeItem(k); } catch (err) {}
+    toast("כל המידע נמחק"); go("count");
+  }
 });
 document.addEventListener("keydown", e => { if (e.target.id === "q" && e.key === "Enter") { e.preventDefault(); handleInput(e.target.value); } });
 document.addEventListener("input", e => { if (e.target.id === "q") SC.q = e.target.value; });
