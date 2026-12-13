@@ -1,5 +1,12 @@
-# הספריות והגופנים של התוכנה: גרסה, מקור ו-SHA-256. הבדיקה test/logic.test.js משווה. כל שינוי כאן = לחשב מחדש את VERSION ולהעתיק אותו ל-CACHE ב-sw.js.
-VERSION c0c66896ca5c  (12 התווים הראשונים של sha256 של שורות הטביעה למטה, מחוברות בשורה חדשה. sw.js משתמש באותה גרסה)
+# כל קבצי התוכנה: SHA-256, ולספריות גם גרסה ומקור. מחושב ב-node tools/stamp.js, והבדיקה test/logic.test.js משווה.
+VERSION 00bafe0ec330  (12 התווים הראשונים של sha256 של שורות הטביעה למטה, מחוברות בשורה חדשה. sw.js משתמש באותה גרסה)
+2c0d902cb5d1f4d02c40e2c6a3cfff6ca46b17913c2c4913782b90b3473e5b3f  index.html
+1271a29c57f76e9ee9b1d19ecbddbc2beb85f237c69c832fff7bf4700d0c31de  style.css
+46409ce9ffe2aacdaca398db109f9f0e171f7b1eb4c97c93abe78cf8c94c4433  app.js
+b544d19f9d983bfa66bfe235b1f5e2f8ee931d8fbfaef76333b8cdbe14959eed  logic.js
+11e0199e1bc241be6754acdb81f0a88104e910d9d0afb92302c98a215f62eba0  manifest.json
+cd988c4c9ee51ae5280fd13ff71b1481837808e2cd94fe2e68bd105ca9a39b73  icon-192.png
+e5cdfd3cdebadbfae41916a5dbffb73b441c05609644734851dd4e35b2e462d9  icon-512.png
 cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41  lib/xlsx.full.min.js  xlsx 0.20.3 https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
 e6551fcdc32f09d6853b2c5126d18d01d9447e0da618a41a11ebeee0f6c20d54  lib/jspdf.umd.min.js  jspdf 4.2.1 npm
 3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6  lib/zxing.min.js  @zxing/library 0.23.0 npm (umd/index.min.js)

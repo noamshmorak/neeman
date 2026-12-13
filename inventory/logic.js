@@ -44,7 +44,8 @@ var LOGIC = (function () {
   const looksLikeCode = q => /^[A-Za-z0-9][A-Za-z0-9\-./]{0,29}$/.test(String(q ?? "").trim());
   /* key of a count line: encodeURIComponent never makes two different codes collide */
   const MAX_QTY = 1e7; // a line's quantity is always below this, also after "add"
-  const EVENT_TYPES = ["restore", "catalog", "count-delete", "wipe"];
+  const EVENT_TYPES = ["restore", "catalog", "catalog-clear", "count-delete", "wipe", "broken-delete", "settings"];
+  const API = 3; // app.js checks it: an app.js and a logic.js from different versions never run together
   const lineKey = (cid, code) => cid + "__" + encodeURIComponent(String(code));
   /* quantity typed by the worker: a number >= 0 (decimals allowed for weighed goods), else null */
   function parseQty(v) {
@@ -158,6 +159,6 @@ var LOGIC = (function () {
   /* how many lines, counts or catalog rows the check removed (joined duplicates are not "removed") */
   const dropped = s => (s.lines - s.linesKept) + (s.counts - s.countsKept) + (s.catRows - s.catKept);
 
-  return { MAX_QTY, EVENT_TYPES, dropped, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
+  return { API, MAX_QTY, EVENT_TYPES, dropped, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
 })();
 if (typeof module !== "undefined") module.exports = LOGIC;

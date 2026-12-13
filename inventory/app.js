@@ -1,6 +1,20 @@
 "use strict";
+/* the app could not start: say so in plain words, keep the person's data, and let them download it */
+function fatal(msg, reloadOnce) {
+  if (reloadOnce) { try { if (!sessionStorage.getItem("neeman-inventory-reloaded")) { sessionStorage.setItem("neeman-inventory-reloaded", "1"); location.reload(); return; } } catch (e) {} }
+  const v = document.getElementById("view") || document.body; v.textContent = "";
+  const box = document.createElement("div"); box.className = "panel fatal";
+  const p = document.createElement("p"); p.textContent = msg + " המידע שלך שמור בטלפון. אפשר להוריד אותו כקובץ, ולנסות שוב לרענן.";
+  const dl = document.createElement("button"); dl.className = "btn primary big"; dl.textContent = "הורד את המידע שלי";
+  dl.onclick = () => { let data = {}; try { for (const k of Object.keys(localStorage)) if (k.startsWith("neeman-inventory-")) data[k] = localStorage.getItem(k); } catch (e) {}
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })); a.download = "המידע-של-ספירת-מלאי.json"; document.body.append(a); a.click(); };
+  const re = document.createElement("button"); re.className = "btn big"; re.textContent = "רענן"; re.onclick = () => location.reload();
+  box.append(p, dl, re); v.append(box);
+}
 /* the app must not run inside another site's frame (clickjacking) */
 if (window.top !== window.self) { document.documentElement.innerHTML = ""; throw new Error("framed"); }
+/* app.js and logic.js must come from the same version (the phone keeps both); otherwise stop with a clear message instead of a blank screen */
+if (!window.LOGIC || LOGIC.API !== 3) { fatal("התוכנה באמצע עדכון.", true); throw new Error("version"); }
 const { MAX_QTY, dropped, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows } = LOGIC;
 const $ = (s, r = document) => r.querySelector(s);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -18,14 +32,16 @@ let DB = EMPTY(), CAT = null; // CAT = { fname, at, rows:[{code,name}] }
 let IDX = new Map(), loadProblem = "", catChars = 0;
 /* damaged data that could not be put aside (no room): nothing is saved until it is downloaded, so it is never lost */
 let brokenRaw = null;
-function keepBroken(raw) { try { if (localStorage.getItem(BROKENKEY) !== raw) localStorage.setItem(BROKENKEY, raw); return true; } catch (e) { return false; } }
+/* an earlier copy that was not downloaded yet is never overwritten: then this one must be downloaded first */
+function keepBroken(raw) { try { const old = localStorage.getItem(BROKENKEY); if (old === raw) return true; if (old) return false; localStorage.setItem(BROKENKEY, raw); return true; } catch (e) { return false; } }
 /* stored data goes through the same check as a backup file: broken data never stops the app, and is never thrown away silently */
 function load() {
   loadProblem = ""; brokenRaw = null;
   let rd = null, rc = null;
   try { rd = localStorage.getItem(DBKEY); rc = localStorage.getItem(CATKEY); } catch (e) {}
   let d = null, c = null; try { d = rd ? JSON.parse(rd) : null; } catch (e) {} try { c = rc ? JSON.parse(rc) : null; } catch (e) {}
-  let v = null; try { v = validateBackup({ app: "neeman-inventory", db: d || EMPTY(), cat: c }); } catch (e) {}
+  // no try here: if the check itself fails it is a bug in the app, not bad data. Then the app stops with a message and touches nothing.
+  const v = validateBackup({ app: "neeman-inventory", db: d || EMPTY(), cat: c });
   const lost = v ? dropped(v.stats) : 0;
   const bad = (rd && (!d || !v)) || (rc && !(v && v.cat)) || lost > 0;
   DB = v ? { ...EMPTY(), ...v.db, settings: { ...EMPTY().settings, ...v.db.settings } } : EMPTY();
@@ -36,7 +52,7 @@ function load() {
     if (keepBroken(raw)) {
       loadProblem = d && v && lost ? `${lost} פריטים פגומים הוסרו מהמידע השמור. עותק של המידע המקורי נשמר בצד (הגדרות ← גיבוי).` : "המידע השמור בטלפון היה פגום. עותק שלו נשמר בצד (הגדרות ← גיבוי), ומה שהיה תקין נשאר. אם יש לך גיבוי, אפשר לשחזר אותו.";
       save(); saveCat();
-    } else { brokenRaw = raw; loadProblem = "המידע השמור בטלפון פגום, ואין מקום לשמור עותק שלו. הורד אותו לפני שממשיכים, כדי שלא יאבד."; }
+    } else { brokenRaw = raw; loadProblem = "המידע השמור בטלפון פגום, ואין איפה לשמור עותק שלו (אין מקום, או שיש כבר עותק פגום קודם). הורד אותו לפני שממשיכים, כדי שלא יאבד."; }
   } else if (v && v.stats.merged) save(); // lines of an older version moved to their new keys
 }
 function save() {
@@ -57,7 +73,7 @@ const linesOf = cid => Object.values(DB.lines).filter(l => l.countId === cid);
 try { navigator.storage?.persist?.(); } catch (e) {}
 
 /* the app open in two windows: the last one to save would erase the other's lines */
-let otherWindow = false;
+let otherWindow = false, updateReady = false;
 try {
   const bc = new BroadcastChannel("neeman-inventory");
   const mark = v => { if (otherWindow !== v) { otherWindow = v; render(); } };
@@ -78,14 +94,15 @@ addEventListener("hashchange", route);
 function go(v) { if (location.hash !== "#" + v) location.hash = v; else route(); }
 function render() {
   const s = DB.settings; $("#hdr").textContent = [s.business, s.branch].filter(Boolean).join(" · ");
-  const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}${brokenRaw ? `<div class="row" style="margin-top:8px"><button class="btn mini" data-a="dlbroken">הורד את המידע הפגום</button></div>` : ""}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
-  $("#view").innerHTML = top + ({ count: vCount, list: vList, summary: vSummary, setup: vSetup })[view]();
+  const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}${brokenRaw ? `<div class="mt8 row"><button class="btn mini" data-a="dlbroken">הורד את המידע הפגום</button></div>` : ""}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
+  const upd = updateReady ? `<div class="note">יש גרסה חדשה של התוכנה.<div class="mt8 row"><button class="btn mini" data-a="reload">רענן עכשיו</button></div></div>` : "";
+  $("#view").innerHTML = upd + top + ({ count: vCount, list: vList, summary: vSummary, setup: vSetup })[view]();
   after[view]?.();
 }
 const after = {};
 const backupDue = () => (Object.keys(DB.lines).length > 0) && Date.now() - (DB.settings.lastBackupAt || 0) > BACKUP_DAYS * 864e5;
 const fullNote = () => { const p = usedPct(); return p >= 70 ? `<div class="note warn">הזיכרון של הדפדפן מלא ב-${p}% בערך. כדי שהספירה לא תיעצר, הורד גיבוי ומחק ספירות ישנות (למטה, ספירות קודמות ← מחק).</div>` : ""; };
-const backupNote = () => backupDue() ? `<div class="note warn">${DB.settings.lastBackupAt ? `עברו יותר מ-${BACKUP_DAYS} ימים מהגיבוי האחרון.` : "עוד לא הורדת גיבוי."} כל המידע נמצא רק בטלפון הזה.<div class="row" style="margin-top:8px"><button class="btn mini" data-a="backup">הורד גיבוי עכשיו</button></div></div>` : "";
+const backupNote = () => backupDue() ? `<div class="note warn">${DB.settings.lastBackupAt ? `עברו יותר מ-${BACKUP_DAYS} ימים מהגיבוי האחרון.` : "עוד לא הורדת גיבוי."} כל המידע נמצא רק בטלפון הזה.<div class="mt8 row"><button class="btn mini" data-a="backup">הורד גיבוי עכשיו</button></div></div>` : "";
 
 /* ---------- COUNT ---------- */
 const SC = { q: "", msg: "", msgKind: "", choices: [], pendingCode: "", pendingLabel: "" };
@@ -99,7 +116,7 @@ function vCount() {
     <button class="btn primary big" data-a="start">התחל ספירה חדשה</button></div>${fullNote()}${backupNote()}${prevCountsPanel()}`;
   const L = linesOf(c.id), T = totals(L);
   const recent = L.slice().sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 10);
-  const msg = SC.msg ? `<div class="note ${SC.msgKind}">${esc(SC.msg)}${SC.pendingCode ? `<div class="row" style="margin-top:8px"><button class="btn mini" data-a="forcenew">${esc(SC.pendingLabel || "הוסף כמוצר חדש")}</button></div>` : ""}</div>` : "";
+  const msg = SC.msg ? `<div class="note ${SC.msgKind}">${esc(SC.msg)}${SC.pendingCode ? `<div class="mt8 row"><button class="btn mini" data-a="forcenew">${esc(SC.pendingLabel || "הוסף כמוצר חדש")}</button></div>` : ""}</div>` : "";
   const choices = SC.choices.length ? `<div class="list">${SC.choices.map(i => `<div class="li click" data-a="pick" data-i="${i}"><div class="nm"><b>${esc(CAT.rows[i].name || "(בלי שם)")}</b><span class="code">${esc(CAT.rows[i].code)}</span></div></div>`).join("")}</div>` : "";
   return `<div class="panel">
     <div class="row between"><h2>${esc(c.name)}</h2><span class="small muted">התחילה ${esc(fmtDate(c.startedAt))}</span></div>
@@ -182,12 +199,12 @@ function drawCard() {
   bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="cardTitle">
     ${C.isNew && !ex ? `<div class="note warn" id="cardTitle">המוצר לא נמצא בקטלוג הקופה. הקלד את השם שלו.</div><label class="fld">שם המוצר<input id="cardName" class="in" maxlength="120" value="${esc(C.name)}" autocomplete="off"></label>`
       : `<div class="pname" id="cardTitle">${esc(C.name || "(בלי שם)")}</div>`}
-    <div class="muted" style="font-size:17px">מק"ט <span class="code" style="font-size:17px">${esc(C.code)}</span></div>
+    <div class="fs17 muted">מק"ט <span class="fs17 code">${esc(C.code)}</span></div>
     ${ex ? `<div class="note">כבר נספרו <b>${fmtQty(ex.qty)}</b></div>
-      <div class="row"><button class="btn ${C.mode === "add" ? "on" : ""}" data-m="add" aria-pressed="${C.mode === "add"}" style="flex:1">הוסף לכמות</button><button class="btn ${C.mode === "set" ? "on" : ""}" data-m="set" aria-pressed="${C.mode === "set"}" style="flex:1">החלף את הכמות</button></div>` : ""}
-    <label class="fld" style="font-size:18px">${ex ? (C.mode === "add" ? "כמה עוד מצאת?" : "כמה יש בסך הכול?") : "כמה יש?"}<input id="qty" class="in qty" inputmode="decimal" enterkeyhint="done" autocomplete="off" maxlength="12"></label>
-    <p id="cardErr" class="small" role="alert" style="color:var(--bad);margin:0;min-height:1.2em"></p>
-    <div class="row"><button class="btn primary big" data-c="save" style="flex:2">שמור</button><button class="btn big" data-c="cancel" style="flex:1">ביטול</button></div>
+      <div class="row"><button class="f1 btn ${C.mode === "add" ? "on" : ""}" data-m="add" aria-pressed="${C.mode === "add"}">הוסף לכמות</button><button class="f1 btn ${C.mode === "set" ? "on" : ""}" data-m="set" aria-pressed="${C.mode === "set"}">החלף את הכמות</button></div>` : ""}
+    <label class="fs18 fld">${ex ? (C.mode === "add" ? "כמה עוד מצאת?" : "כמה יש בסך הכול?") : "כמה יש?"}<input id="qty" class="in qty" inputmode="decimal" enterkeyhint="done" autocomplete="off" maxlength="12"></label>
+    <p id="cardErr" class="errline small" role="alert"></p>
+    <div class="row"><button class="f2 btn primary big" data-c="save">שמור</button><button class="f1 btn big" data-c="cancel">ביטול</button></div>
   </div>`;
   document.body.append(bg); trapFocus(bg);
   const qty = bg.querySelector("#qty");
@@ -197,7 +214,8 @@ function drawCard() {
     if (e.target.closest("[data-c=save]")) saveCard();
   });
   bg.addEventListener("keydown", e => { if (e.key === "Enter" && (e.target.id === "qty" || e.target.id === "cardName")) { e.preventDefault(); if (e.target.id === "cardName") qty.focus(); else saveCard(); } if (e.key === "Escape") closeCard(); });
-  setTimeout(() => (bg.querySelector("#cardName") && !C.name ? bg.querySelector("#cardName") : qty).focus(), 30);
+  // the first field gets the cursor, unless the person already started typing in the card (fast typing would lose its Enter)
+  setTimeout(() => { if (bg.contains(document.activeElement)) return; (bg.querySelector("#cardName") && !C.name ? bg.querySelector("#cardName") : qty).focus(); }, 30);
 }
 function closeCard() { CARD = null; $(".modal-bg")?.remove(); render(); }
 function saveCard() {
@@ -261,7 +279,7 @@ function vList() {
   if (LS.q.trim()) L = L.filter(l => matchTokens(l.name + " " + l.code, LS.q));
   return `<div class="panel"><h2>מה נספר: ${esc(c.name)}</h2>
     <input id="lq" class="in" placeholder="חיפוש לפי שם או מק&quot;ט" aria-label="חיפוש לפי שם או מק&quot;ט" maxlength="80" value="${esc(LS.q)}" autocomplete="off">
-    <div class="row"><select id="lsort" class="in" style="flex:1" aria-label="סדר"><option value="scan" ${LS.sort === "scan" ? "selected" : ""}>לפי סדר הסריקה (אחרון למעלה)</option><option value="name" ${LS.sort === "name" ? "selected" : ""}>לפי שם המוצר</option></select>
+    <div class="row"><select id="lsort" class="f1 in" aria-label="סדר"><option value="scan" ${LS.sort === "scan" ? "selected" : ""}>לפי סדר הסריקה (אחרון למעלה)</option><option value="name" ${LS.sort === "name" ? "selected" : ""}>לפי שם המוצר</option></select>
     <label class="switch"><input type="checkbox" id="lnew" ${LS.onlyNew ? "checked" : ""}> רק מוצרים שלא בקטלוג</label></div>
     <div class="small muted">${L.length.toLocaleString("he-IL")} שורות</div>
     ${L.length ? linesList(L) : `<p class="muted">אין שורות להצגה.</p>`}</div>`;
@@ -283,12 +301,12 @@ function vSummary() {
     ${others.length > 1 ? `<label class="fld">ספירה<select id="sPick" class="in">${others.map(x => `<option value="${esc(x.id)}" ${x.id === c.id ? "selected" : ""}>${esc(x.name)}${x.status === "open" ? " (פתוחה)" : ""}</option>`).join("")}</select></label>` : ""}
     <div class="small muted">התחילה ${esc(fmtDate(c.startedAt))}${closed ? ` · נסגרה ${esc(fmtDate(c.closedAt))}` : " · פתוחה"}${c.branch ? ` · סניף ${esc(c.branch)}` : ""}</div>
     <div class="stats"><div class="stat"><span class="small muted">מוצרים</span><b>${T.items.toLocaleString("he-IL")}</b></div><div class="stat"><span class="small muted">סך הכמויות</span><b>${fmtQty(T.units)}</b></div><div class="stat"><span class="small muted">לא בקטלוג</span><b>${T.isNew}</b></div></div>
-    <p class="small muted" style="margin:0">"סך הכמויות" מחבר יחידות וגם משקל (למשל 1.5 ק"ג), ולכן הוא רק לעזרה.</p>
+    <p class="m0 small muted">"סך הכמויות" מחבר יחידות וגם משקל (למשל 1.5 ק"ג), ולכן הוא רק לעזרה.</p>
     <label class="fld">סדר השורות בקובץ<select id="pSort" class="in"><option value="name" ${DB.settings.pdfSort === "name" ? "selected" : ""}>לפי שם המוצר</option><option value="scan" ${DB.settings.pdfSort === "scan" ? "selected" : ""}>לפי סדר הסריקה</option></select></label>
     <button class="btn primary big" data-a="pdf" data-c="${esc(c.id)}">הורד PDF</button>
     ${canShareFiles() ? `<button class="btn big" data-a="sharepdf" data-c="${esc(c.id)}">שתף PDF (וואטסאפ ועוד)</button>` : ""}
-    <div class="row"><button class="btn" data-a="xlsx" data-c="${esc(c.id)}" style="flex:1">הורד אקסל</button>${CAT && CAT.rows.length ? `<button class="btn" data-a="missing" data-c="${esc(c.id)}" style="flex:1">אקסל של מה שלא נספר</button>` : ""}</div>
-    ${closed ? `<div class="note">הספירה סגורה ואי אפשר לשנות אותה.</div><button class="btn danger" data-a="delcount" data-c="${esc(c.id)}">מחק את הספירה הזו</button>` : `<button class="btn danger" data-a="close" data-c="${esc(c.id)}">סגור ספירה</button><p class="small muted" style="margin:0">אחרי סגירה אי אפשר לשנות כמויות. הספירה נשמרת ואפשר להוריד אותה שוב.</p>`}
+    <div class="row"><button class="f1 btn" data-a="xlsx" data-c="${esc(c.id)}">הורד אקסל</button>${CAT && CAT.rows.length ? `<button class="f1 btn" data-a="missing" data-c="${esc(c.id)}">אקסל של מה שלא נספר</button>` : ""}</div>
+    ${closed ? `<div class="note">הספירה סגורה ואי אפשר לשנות אותה.</div><button class="btn danger" data-a="delcount" data-c="${esc(c.id)}">מחק את הספירה הזו</button>` : `<button class="btn danger" data-a="close" data-c="${esc(c.id)}">סגור ספירה</button><p class="m0 small muted">אחרי סגירה אי אפשר לשנות כמויות. הספירה נשמרת ואפשר להוריד אותה שוב.</p>`}
   </div>
   ${closed && L.length ? `<div class="panel"><h3>השורות</h3>${linesList(sortLines(L, "name"), true)}</div>` : ""}`;
 }
@@ -315,7 +333,7 @@ function countXlsx(c) {
   // every change of a quantity and every deleted line, so a count can be checked afterwards
   const log = [["מק\"ט", "שם המוצר", "מתי", "פעולה", "כמות שהוקלדה"]];
   for (const l of sortLines(L, "scan")) for (const x of l.log || []) log.push([l.code, l.name, fmtDate(x.at), x.mode === "add" ? "הוספה" : "קביעה", x.qty]);
-  const EV = { restore: "שחזור מגיבוי", catalog: "קטלוג חדש", "count-delete": "מחיקת ספירה", wipe: "מחיקת הכל" };
+  const EV = { restore: "שחזור מגיבוי", catalog: "קטלוג חדש", "catalog-clear": "הסרת הקטלוג", "count-delete": "מחיקת ספירה", wipe: "מחיקת הכל", "broken-delete": "מחיקת עותק פגום", settings: "שינוי פרטים" };
   for (const e of DB.events || []) log.push(["", "", fmtDate(e.at), EV[e.type] || e.type, e.detail + (e.by ? " (" + e.by + ")" : "")]);
   const del = [["מק\"ט", "שם המוצר", "כמות לפני המחיקה", "נמחק ב", "על ידי"]];
   for (const x of (DB.deleted || []).filter(x => x.line.countId === c.id)) del.push([x.line.code, x.line.name, x.line.qty, fmtDate(x.at), x.by]);
@@ -381,7 +399,7 @@ function vSetup() {
   const s = DB.settings;
   const catPanel = catMap ? catMapPanel() : `<div class="panel"><h2>קטלוג הקופה</h2>
     ${CAT && CAT.rows.length ? `<div class="note">טעון: <b>${CAT.rows.length.toLocaleString("he-IL")}</b> מוצרים, מהקובץ ${esc(CAT.fname)} (${esc(fmtDate(CAT.at))}).</div>` : `<div class="note warn">עוד לא נטען קטלוג.</div>`}
-    <p class="small muted" style="margin:0">קובץ אקסל או CSV שיוצא מהקופה, עם עמודת קוד פריט (ברקוד) ועמודת תיאור. טעינה חדשה מחליפה את הקטלוג. הספירות לא נמחקות.</p>
+    <p class="m0 small muted">קובץ אקסל או CSV שיוצא מהקופה, עם עמודת קוד פריט (ברקוד) ועמודת תיאור. טעינה חדשה מחליפה את הקטלוג. הספירות לא נמחקות.</p>
     <button class="btn primary" data-a="loadcat">${CAT ? "טען קטלוג חדש" : "טען קטלוג"}</button>
     ${CAT ? `<button class="btn danger" data-a="clearcat">הסר את הקטלוג</button>` : ""}</div>`;
   return `<div class="panel"><h2>פרטים</h2>
@@ -391,9 +409,9 @@ function vSetup() {
     <button class="btn primary" data-a="savesettings">שמור פרטים</button></div>
   ${catPanel}
   <div class="panel"><h2>גיבוי</h2>
-    <p class="small muted" style="margin:0">כל המידע נשמר רק בטלפון הזה. כדאי להוריד גיבוי מדי פעם.${s.lastBackupAt ? ` הגיבוי האחרון: ${esc(fmtDate(s.lastBackupAt))}.` : ""} המידע תופס בערך ${usedPct()}% מהמקום בדפדפן.</p>
-    ${hasBroken() ? `<div class="note warn">יש עותק של מידע פגום שנשמר בצד.<div class="row" style="margin-top:8px"><button class="btn mini" data-a="dlbroken">הורד עותק פגום</button><button class="btn mini danger" data-a="delbroken">מחק עותק פגום</button></div></div>` : ""}
-    <div class="row"><button class="btn" data-a="backup" style="flex:1">הורד גיבוי</button><button class="btn" data-a="restore" style="flex:1">שחזר מגיבוי</button></div>
+    <p class="m0 small muted">כל המידע נשמר רק בטלפון הזה. כדאי להוריד גיבוי מדי פעם.${s.lastBackupAt ? ` הגיבוי האחרון: ${esc(fmtDate(s.lastBackupAt))}.` : ""} המידע תופס בערך ${usedPct()}% מהמקום בדפדפן.</p>
+    ${hasBroken() ? `<div class="note warn">יש עותק של מידע פגום שנשמר בצד.<div class="mt8 row"><button class="btn mini" data-a="dlbroken">הורד עותק פגום</button><button class="btn mini danger" data-a="delbroken">מחק עותק פגום</button></div></div>` : ""}
+    <div class="row"><button class="f1 btn" data-a="backup">הורד גיבוי</button><button class="f1 btn" data-a="restore">שחזר מגיבוי</button></div>
     <button class="btn danger" data-a="wipe">מחק את כל המידע</button></div>`;
 }
 const hasBroken = () => { try { return !!localStorage.getItem(BROKENKEY); } catch (e) { return false; } };
@@ -403,13 +421,13 @@ function catMapPanel() {
   const prev = st.rows.slice(st.headerRow + 1, st.headerRow + 6);
   const n = st.cols.code >= 0 ? catalogRows(st.rows, st.headerRow, st.cols).length : 0;
   return `<div class="panel"><h2>טעינת קטלוג: ${esc(st.fname)}</h2>
-    <p class="small muted" style="margin:0">בדוק שהעמודות נכונות. חובה לבחור את עמודת קוד הפריט.</p>
+    <p class="m0 small muted">בדוק שהעמודות נכונות. חובה לבחור את עמודת קוד הפריט.</p>
     <label class="fld">שורת הכותרות<input id="mHead" class="in" type="number" min="1" value="${st.headerRow + 1}"></label>
     <label class="fld">קוד פריט (ברקוד)<select class="in" data-mf="code">${opts(st.cols.code)}</select></label>
     <label class="fld">תיאור (שם המוצר)<select class="in" data-mf="name">${opts(st.cols.name)}</select></label>
     <div class="tbl"><table><thead><tr><th>קוד פריט</th><th>תיאור</th></tr></thead><tbody>${prev.map(r => `<tr><td dir="ltr">${esc(st.cols.code >= 0 ? r[st.cols.code] : "")}</td><td>${esc(st.cols.name >= 0 ? r[st.cols.name] : "")}</td></tr>`).join("")}</tbody></table></div>
     <div class="note">ייטענו ${n.toLocaleString("he-IL")} מוצרים.</div>
-    <div class="row"><button class="btn primary" data-a="catapply" style="flex:2" ${st.cols.code < 0 || !n ? "disabled" : ""}>שמור קטלוג</button><button class="btn" data-a="catcancel" style="flex:1">ביטול</button></div></div>`;
+    <div class="row"><button class="f2 btn primary" data-a="catapply" ${st.cols.code < 0 || !n ? "disabled" : ""}>שמור קטלוג</button><button class="f1 btn" data-a="catcancel">ביטול</button></div></div>`;
 }
 after.setup = () => {
   const h = $("#mHead"); if (h) h.onchange = () => { catMap.headerRow = Math.max(0, Math.min(catMap.rows.length - 1, (parseInt(h.value, 10) || 1) - 1)); catMap.cols = guessCols(catMap.rows[catMap.headerRow] || [], CAT_FIELDS); render(); };
@@ -422,6 +440,8 @@ async function readCatFile(file) {
     let rows;
     if (/\.(csv|txt)$/i.test(file.name)) { // CSV from a register: UTF-8, or Windows Hebrew (1255). Every cell stays text (00123 keeps its zeros).
       let text; try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder("windows-1255").decode(buf); }
+      const ls = text.split(/\r?\n/); // a file with millions of rows or commas would freeze the phone
+      if (ls.length > 200002 || ls.some(l => l.length > 4000)) return toast("הקובץ גדול מדי או לא תקין (יותר מ-200,000 שורות, או שורה ארוכה מאוד).");
       const wb = XLSX.read(text.replace(/^﻿/, ""), { type: "string", raw: true });
       rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
     } else {
@@ -447,9 +467,9 @@ async function readCatFile(file) {
 function applyCatalog() {
   const rows = catalogRows(catMap.rows, catMap.headerRow, catMap.cols);
   if (!rows.length) return toast("לא נמצאו מוצרים בעמודה שנבחרה.");
+  if (!commit(() => logEvent("catalog", `${catMap.fname}: ${rows.length} מוצרים`))) return; // the record comes first: no change without it
   const old = CAT; CAT = { fname: catMap.fname, at: Date.now(), rows };
   if (!saveCat()) { CAT = old; return; }
-  commit(() => logEvent("catalog", `${catMap.fname}: ${rows.length} מוצרים`));
   IDX = buildIndex(CAT.rows); catMap = null; toast(`הקטלוג נשמר: ${rows.length.toLocaleString("he-IL")} מוצרים`); render();
 }
 /* returns true only when the person says the file was saved (a download can fail or be cancelled, mostly on iPhone) */
@@ -461,13 +481,16 @@ function backup(name) {
   return true;
 }
 async function restore(file) {
+  if (brokenRaw) return toast("קודם הורד את המידע הפגום (הכפתור בראש המסך).");
   if (file.size > MAX_BAK_BYTES) return toast("הקובץ גדול מדי לגיבוי של ספירת מלאי.");
   let v = null; try { v = validateBackup(JSON.parse(await file.text())); } catch (e) {}
   if (!v) return toast("זה לא קובץ גיבוי תקין של ספירת מלאי. שום דבר לא השתנה.");
   if (!confirm("השחזור מחליף את כל המידע שבטלפון הזה במידע מהגיבוי. לפני כן יורד גיבוי של המצב הנוכחי. להמשיך?")) return;
   if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-שחזור-${today()}.json`)) return toast("השחזור בוטל, כי הגיבוי של המצב הנוכחי לא נשמר.");
   const oldDB = DB, oldCAT = CAT;
+  const keepEvents = oldDB.events || []; // what happened on this phone stays on record, also after a restore
   DB = { ...EMPTY(), ...v.db, settings: { ...EMPTY().settings, ...v.db.settings } }; CAT = v.cat;
+  const seen = new Set(); DB.events = (DB.events || []).concat(keepEvents).filter(e => { const k = e.type + e.at + e.detail; if (seen.has(k)) return false; seen.add(k); return true; }).sort((p, q) => p.at - q.at).slice(-499);
   logEvent("restore", `${file.name}: ${Object.keys(DB.counts).length} ספירות, ${Object.keys(DB.lines).length} שורות`);
   if (!save() || !saveCat()) { DB = oldDB; CAT = oldCAT; save(); saveCat(); return toast("השחזור לא הצליח (אין מקום בזיכרון). המידע הקודם נשאר."); }
   IDX = CAT ? buildIndex(CAT.rows) : new Map(); loadProblem = ""; toast("השחזור הושלם"); go("count");
@@ -487,6 +510,7 @@ document.addEventListener("click", async e => {
     const l = DB.lines[b.dataset.k];
     if (l && confirm(`למחוק את "${l.name || l.code}" מהספירה?`) && commit(() => { (DB.deleted ||= []).push({ line: l, at: Date.now(), by: DB.settings.counter || "" }); DB.deleted = DB.deleted.slice(-2000); delete DB.lines[l.id]; })) { toast("נמחק"); render(); }
   }
+  else if (a === "reload") location.reload();
   else if (a === "viewcount") { viewCountId = b.dataset.c; go("summary"); }
   else if (a === "delcount") {
     const c = DB.counts[b.dataset.c]; if (!c || c.status !== "closed") return;
@@ -501,7 +525,7 @@ document.addEventListener("click", async e => {
     download(new Blob([raw], { type: "application/json" }), `מידע-פגום-ספירת-מלאי-${today()}.json`);
     if (brokenRaw && confirm("הקובץ ירד ונשמר בטלפון?")) { brokenRaw = null; loadProblem = "המידע הפגום ירד. התוכנה ממשיכה עם מה שהיה תקין."; save(); saveCat(); render(); }
   }
-  else if (a === "delbroken") { if (confirm("למחוק את העותק של המידע הפגום? אי אפשר לשחזר אותו אחר כך.")) { try { localStorage.removeItem(BROKENKEY); } catch (err) {} render(); } }
+  else if (a === "delbroken") { if (confirm("למחוק את העותק של המידע הפגום? אי אפשר לשחזר אותו אחר כך.") && commit(() => logEvent("broken-delete", ""))) { try { localStorage.removeItem(BROKENKEY); } catch (err) {} render(); } }
   else if (a === "pdf" || a === "sharepdf") {
     const c = DB.counts[b.dataset.c]; if (!c) return; b.disabled = true; const t = b.textContent; b.textContent = "מכין את הקובץ…";
     try {
@@ -520,18 +544,20 @@ document.addEventListener("click", async e => {
       if (confirm("להוריד עכשיו גיבוי? כל המידע נמצא רק בטלפון הזה.")) backup();
     } else if (c) { load(); render(); }
   }
-  else if (a === "savesettings") { if (commit(() => { DB.settings.business = $("#sBus").value.trim().slice(0, 120); DB.settings.branch = $("#sBr").value.trim().slice(0, 120); DB.settings.counter = $("#sCnt").value.trim().slice(0, 120); })) { toast("נשמר"); render(); } }
+  else if (a === "savesettings") { if (commit(() => { const before = DB.settings.counter || "", after = $("#sCnt").value.trim().slice(0, 120); if (before !== after) logEvent("settings", `שם הסופר: "${before}" ← "${after}"`); DB.settings.business = $("#sBus").value.trim().slice(0, 120); DB.settings.branch = $("#sBr").value.trim().slice(0, 120); DB.settings.counter = $("#sCnt").value.trim().slice(0, 120); })) { toast("נשמר"); render(); } }
   else if (a === "loadcat") $("#fCat").click();
   else if (a === "catapply") applyCatalog();
   else if (a === "catcancel") { catMap = null; render(); }
-  else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.")) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else CAT = old; } }
+  else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.") && commit(() => logEvent("catalog-clear", CAT ? `${CAT.fname}: ${CAT.rows.length} מוצרים` : ""))) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else CAT = old; } }
   else if (a === "backup") { if (backup()) toast("הגיבוי נשמר"); render(); }
   else if (a === "restore") $("#fBak").click();
   else if (a === "wipe") {
     const w = prompt('כדי למחוק את כל הספירות, הקטלוג וההגדרות, הקלד את המילה "מחק":'); if (!w || w.trim() !== "מחק") return;
     if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-מחיקה-${today()}.json`)) return toast("המחיקה בוטלה, כי הגיבוי לא נשמר.");
+    const n = Object.keys(DB.lines).length, by = DB.settings.counter || "";
     DB = EMPTY(); CAT = null; IDX = new Map(); brokenRaw = null; loadProblem = ""; catChars = 0;
     try { for (const k of Object.keys(localStorage)) if (k.startsWith("neeman-inventory-")) localStorage.removeItem(k); } catch (err) {}
+    DB.events.push({ type: "wipe", at: Date.now(), by, detail: `${n} שורות נמחקו` }); save(); // the only thing left: that everything was deleted
     toast("כל המידע נמחק"); go("count");
   }
 });
@@ -543,6 +569,9 @@ $("#fBak").addEventListener("change", e => { const f = e.target.files[0]; e.targ
 /* another window saved: reload, and keep an open card pointing at the stored line */
 addEventListener("storage", e => { if (e.key === DBKEY || e.key === CATKEY) { load(); if (CARD) CARD.ex = DB.lines[CARD.key] || null; else render(); } });
 
-load(); route();
+try { load(); route(); try { sessionStorage.removeItem("neeman-inventory-reloaded"); } catch (e) {} }
+catch (e) { console.error(e); fatal("התוכנה לא נפתחה."); }
+/* a new version was saved on the phone: offer to switch to it (never in the middle of typing a quantity on its own) */
+if ("serviceWorker" in navigator && navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener("controllerchange", () => { updateReady = true; if (!CARD) render(); });
 /* offline: the files are kept on the phone (sw.js) */
 if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
