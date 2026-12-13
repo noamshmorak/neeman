@@ -74,7 +74,7 @@ const linesOf = cid => Object.values(DB.lines).filter(l => l.countId === cid);
 try { navigator.storage?.persist?.(); } catch (e) {}
 
 /* the app open in two windows: the last one to save would erase the other's lines */
-let otherWindow = false, updateReady = false;
+let otherWindow = false, updateReady = false, staleVersion = false;
 try {
   const bc = new BroadcastChannel("neeman-inventory");
   const mark = v => { if (otherWindow !== v) { otherWindow = v; render(); } };
@@ -94,6 +94,7 @@ function route() {
 addEventListener("hashchange", route);
 function go(v) { if (location.hash !== "#" + v) location.hash = v; else route(); }
 function render() {
+  if (staleVersion && !CARD) { location.reload(); return; } // another window switched to a new version
   const s = DB.settings; $("#hdr").textContent = [s.business, s.branch].filter(Boolean).join(" · ");
   const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}${brokenRaw ? `<div class="mt8 row"><button class="btn mini" data-a="dlbroken">הורד את המידע הפגום</button></div>` : ""}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
   const upd = updateReady ? `<div class="note">יש גרסה חדשה של התוכנה.<div class="mt8 row"><button class="btn mini" data-a="reload">רענן עכשיו</button></div></div>` : "";
@@ -242,6 +243,7 @@ function saveCard() {
 /* camera: BarcodeDetector where the browser has it, otherwise the ZXing library (kept next to the app, works offline) */
 let scanStop = null;
 async function scCam() {
+  if (staleVersion) { location.reload(); return; } // the camera library would come from the new version
   if (scanStop || !openCount()) return;
   const bg = document.createElement("div"); bg.className = "modal-bg";
   bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="camTitle"><div class="row between"><h2 id="camTitle">סרוק ברקוד</h2><button class="btn" data-x>סגור</button></div><video class="scvideo" playsinline muted autoplay></video><p class="small muted" id="scHint" role="status">כוון את המצלמה אל הברקוד</p></div>`;
@@ -446,7 +448,8 @@ async function readCatFile(file) {
       let rowsN = 1, cells = 1, inRow = 0, rowStart = 0, tooBig = false;
       for (let i = 0; i < text.length; i++) {
         const ch = text.charCodeAt(i);
-        if (ch === 10) { if (++rowsN > 200002 || i - rowStart > 4000) { tooBig = true; break; } rowStart = i; inRow = 0; cells++; }
+        // a row ends with \n, \r\n, or only \r (Excel for Mac, old cash registers)
+        if (ch === 10 || (ch === 13 && text.charCodeAt(i + 1) !== 10)) { if (++rowsN > 200002 || i - rowStart > 4000) { tooBig = true; break; } rowStart = i; inRow = 0; cells++; }
         else if (ch === 44 || ch === 59 || ch === 9) { cells++; if (++inRow > 200 || cells > 2000000) { tooBig = true; break; } }
       }
       if (tooBig || text.length - rowStart > 4000) return toast("הקובץ גדול מדי או לא תקין (יותר מ-200,000 שורות, יותר מ-200 עמודות, או שורה ארוכה מאוד).");
@@ -477,9 +480,10 @@ async function readCatFile(file) {
 function applyCatalog() {
   const rows = catalogRows(catMap.rows, catMap.headerRow, catMap.cols);
   if (!rows.length) return toast("לא נמצאו מוצרים בעמודה שנבחרה.");
+  const evBefore = (DB.events || []).slice(); // to go back exactly, also when the record pushed out the oldest one
   if (!commit(() => logEvent("catalog", `${catMap.fname}: ${rows.length} מוצרים`))) return; // the record comes first: no change without it
   const old = CAT; CAT = { fname: catMap.fname, at: Date.now(), rows };
-  if (!saveCat()) { CAT = old; commit(() => DB.events.pop()); return; } // the change did not happen: neither does its record
+  if (!saveCat()) { CAT = old; commit(() => { DB.events = evBefore; }); return; } // the change did not happen: neither does its record
   IDX = buildIndex(CAT.rows); catMap = null; toast(`הקטלוג נשמר: ${rows.length.toLocaleString("he-IL")} מוצרים`); render();
 }
 /* returns true only when the person says the file was saved (a download can fail or be cancelled, mostly on iPhone) */
@@ -559,7 +563,7 @@ document.addEventListener("click", async e => {
   else if (a === "loadcat") $("#fCat").click();
   else if (a === "catapply") applyCatalog();
   else if (a === "catcancel") { catMap = null; render(); }
-  else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.") && commit(() => logEvent("catalog-clear", CAT ? `${CAT.fname}: ${CAT.rows.length} מוצרים` : ""))) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else { CAT = old; commit(() => DB.events.pop()); } } }
+  else if (a === "clearcat") { const evBefore = (DB.events || []).slice(); if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.") && commit(() => logEvent("catalog-clear", CAT ? `${CAT.fname}: ${CAT.rows.length} מוצרים` : ""))) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else { CAT = old; commit(() => { DB.events = evBefore; }); } } }
   else if (a === "backup") { if (backup()) toast("הגיבוי נשמר"); render(); }
   else if (a === "restore") $("#fBak").click();
   else if (a === "wipe") {
@@ -597,6 +601,9 @@ function switchVersion() {
   else location.reload();
 }
 if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
-  navigator.serviceWorker.addEventListener("controllerchange", () => { if (switching) location.reload(); });
+  // a new version came in from another window: this one reloads as soon as no card is open (an open card is finished first), so it never mixes files
+  // (the very first install also takes control of the page, but there is no other version then: nothing to do)
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (switching) location.reload(); else if (hadController) { if (!CARD) location.reload(); else staleVersion = true; } });
   navigator.serviceWorker.register("sw.js").then(watchUpdate).catch(() => {});
 }

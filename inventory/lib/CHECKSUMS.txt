@@ -1,8 +1,8 @@
 # כל קבצי התוכנה: SHA-256. מחושב ב-node tools/stamp.js (הספריות נבדקות מול lib/PINNED.txt), והבדיקה test/logic.test.js משווה.
-VERSION e529a8f23410  (12 התווים הראשונים של sha256 של שורות הטביעה למטה, מחוברות בשורה חדשה. sw.js משתמש באותה גרסה)
+VERSION a589d7f3f75e  (12 התווים הראשונים של sha256 של שורות הטביעה למטה ושל שורת SW, מחוברות בשורה חדשה. sw.js משתמש באותה גרסה)
 2c0d902cb5d1f4d02c40e2c6a3cfff6ca46b17913c2c4913782b90b3473e5b3f  index.html
 1271a29c57f76e9ee9b1d19ecbddbc2beb85f237c69c832fff7bf4700d0c31de  style.css
-b79852dd28849cd7322689080c0f260fc205fe4535b11f0668a3f8451999be01  app.js
+4c66874f8dc075a424d55ae6758caccacbca34532365d80b0189ce6076cbec26  app.js
 b544d19f9d983bfa66bfe235b1f5e2f8ee931d8fbfaef76333b8cdbe14959eed  logic.js
 11e0199e1bc241be6754acdb81f0a88104e910d9d0afb92302c98a215f62eba0  manifest.json
 cd988c4c9ee51ae5280fd13ff71b1481837808e2cd94fe2e68bd105ca9a39b73  icon-192.png
@@ -12,3 +12,4 @@ e6551fcdc32f09d6853b2c5126d18d01d9447e0da618a41a11ebeee0f6c20d54  lib/jspdf.umd.
 3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6  lib/zxing.min.js  @zxing/library 0.23.0 npm (umd/index.min.js)
 f1f7cfaef59431c7b391df81fb05520273303840bbe917213a2ab9f41b839675  fonts/heebo-hebrew.woff2  Heebo Google Fonts (עותק מהמערכת)
 50dae2e12dae22c920388023e35aaebcd1e1d27bbe915c83d64210377e083e60  fonts/heebo-latin.woff2  Heebo Google Fonts (עותק מהמערכת)
+SW d9f1760715fd237564a3962fc3f06da860415c7537fe67cc6105561f47075eb8  (sw.js בלי השורות של CACHE ו-HASHES)
