@@ -1,0 +1,7 @@
+# ספריות וגופנים מבחוץ: טביעות קבועות שנבדקו ביד (גרסה ומקור). לא נכתב אוטומטית.
+# להחלפת ספרייה: בודקים פרצות ידועות, מורידים מהמקור הרשמי, ומעדכנים כאן ביד. stamp.js והבדיקות נכשלים אם קובץ לא תואם.
+cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41  lib/xlsx.full.min.js  xlsx 0.20.3 https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
+e6551fcdc32f09d6853b2c5126d18d01d9447e0da618a41a11ebeee0f6c20d54  lib/jspdf.umd.min.js  jspdf 4.2.1 npm
+3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6  lib/zxing.min.js  @zxing/library 0.23.0 npm (umd/index.min.js)
+f1f7cfaef59431c7b391df81fb05520273303840bbe917213a2ab9f41b839675  fonts/heebo-hebrew.woff2  Heebo Google Fonts (עותק מהמערכת)
+50dae2e12dae22c920388023e35aaebcd1e1d27bbe915c83d64210377e083e60  fonts/heebo-latin.woff2  Heebo Google Fonts (עותק מהמערכת)

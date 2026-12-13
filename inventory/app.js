@@ -7,7 +7,8 @@ function fatal(msg, reloadOnce) {
   const p = document.createElement("p"); p.textContent = msg + " המידע שלך שמור בטלפון. אפשר להוריד אותו כקובץ, ולנסות שוב לרענן.";
   const dl = document.createElement("button"); dl.className = "btn primary big"; dl.textContent = "הורד את המידע שלי";
   dl.onclick = () => { let data = {}; try { for (const k of Object.keys(localStorage)) if (k.startsWith("neeman-inventory-")) data[k] = localStorage.getItem(k); } catch (e) {}
-    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })); a.download = "המידע-של-ספירת-מלאי.json"; document.body.append(a); a.click(); };
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })); a.download = "המידע-של-ספירת-מלאי.json"; document.body.append(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
   const re = document.createElement("button"); re.className = "btn big"; re.textContent = "רענן"; re.onclick = () => location.reload();
   box.append(p, dl, re); v.append(box);
 }
@@ -440,10 +441,19 @@ async function readCatFile(file) {
     let rows;
     if (/\.(csv|txt)$/i.test(file.name)) { // CSV from a register: UTF-8, or Windows Hebrew (1255). Every cell stays text (00123 keeps its zeros).
       let text; try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder("windows-1255").decode(buf); }
-      const ls = text.split(/\r?\n/); // a file with millions of rows or commas would freeze the phone
-      if (ls.length > 200002 || ls.some(l => l.length > 4000)) return toast("הקובץ גדול מדי או לא תקין (יותר מ-200,000 שורות, או שורה ארוכה מאוד).");
-      const wb = XLSX.read(text.replace(/^﻿/, ""), { type: "string", raw: true });
-      rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
+      // a file with millions of rows, columns or commas would freeze the phone: one quick pass that stops at the first problem.
+      // At most 200,002 rows, 200 columns in a row, 4,000 characters in a row and 2 million cells in all (a real catalog has a handful of columns)
+      let rowsN = 1, cells = 1, inRow = 0, rowStart = 0, tooBig = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charCodeAt(i);
+        if (ch === 10) { if (++rowsN > 200002 || i - rowStart > 4000) { tooBig = true; break; } rowStart = i; inRow = 0; cells++; }
+        else if (ch === 44 || ch === 59 || ch === 9) { cells++; if (++inRow > 200 || cells > 2000000) { tooBig = true; break; } }
+      }
+      if (tooBig || text.length - rowStart > 4000) return toast("הקובץ גדול מדי או לא תקין (יותר מ-200,000 שורות, יותר מ-200 עמודות, או שורה ארוכה מאוד).");
+      const wb = XLSX.read(text.replace(/^﻿/, ""), { type: "string", raw: true, sheetRows: 200002 });
+      const sh = wb.Sheets[wb.SheetNames[0]]; if (!sh || !sh["!ref"]) return toast("הקובץ ריק.");
+      const r = XLSX.utils.decode_range(sh["!ref"]); r.e.c = Math.min(r.e.c, r.s.c + 49); r.e.r = Math.min(r.e.r, r.s.r + 200001); sh["!ref"] = XLSX.utils.encode_range(r); // at most 50 columns, like Excel files
+      rows = XLSX.utils.sheet_to_json(sh, { header: 1, raw: true, defval: "" });
     } else {
       const b = new Uint8Array(buf.slice(0, 4));
       const zip = b[0] === 0x50 && b[1] === 0x4b, ole = b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0;
@@ -469,7 +479,7 @@ function applyCatalog() {
   if (!rows.length) return toast("לא נמצאו מוצרים בעמודה שנבחרה.");
   if (!commit(() => logEvent("catalog", `${catMap.fname}: ${rows.length} מוצרים`))) return; // the record comes first: no change without it
   const old = CAT; CAT = { fname: catMap.fname, at: Date.now(), rows };
-  if (!saveCat()) { CAT = old; return; }
+  if (!saveCat()) { CAT = old; commit(() => DB.events.pop()); return; } // the change did not happen: neither does its record
   IDX = buildIndex(CAT.rows); catMap = null; toast(`הקטלוג נשמר: ${rows.length.toLocaleString("he-IL")} מוצרים`); render();
 }
 /* returns true only when the person says the file was saved (a download can fail or be cancelled, mostly on iPhone) */
@@ -510,7 +520,7 @@ document.addEventListener("click", async e => {
     const l = DB.lines[b.dataset.k];
     if (l && confirm(`למחוק את "${l.name || l.code}" מהספירה?`) && commit(() => { (DB.deleted ||= []).push({ line: l, at: Date.now(), by: DB.settings.counter || "" }); DB.deleted = DB.deleted.slice(-2000); delete DB.lines[l.id]; })) { toast("נמחק"); render(); }
   }
-  else if (a === "reload") location.reload();
+  else if (a === "reload") switchVersion();
   else if (a === "viewcount") { viewCountId = b.dataset.c; go("summary"); }
   else if (a === "delcount") {
     const c = DB.counts[b.dataset.c]; if (!c || c.status !== "closed") return;
@@ -539,19 +549,21 @@ document.addEventListener("click", async e => {
   else if (a === "missing") { const c = DB.counts[b.dataset.c]; if (c) missingXlsx(c); }
   else if (a === "close") {
     const c = DB.counts[b.dataset.c];
-    if (c && confirm(`לסגור את "${c.name}"? אחרי סגירה אי אפשר לשנות כמויות.`) && commit(() => { c.status = "closed"; c.closedAt = Date.now(); })) {
+    if (!c || !confirm(`לסגור את "${c.name}"? אחרי סגירה אי אפשר לשנות כמויות.`)) return;
+    if (commit(() => { c.status = "closed"; c.closedAt = Date.now(); })) {
       viewCountId = c.id; toast("הספירה נסגרה"); render();
       if (confirm("להוריד עכשיו גיבוי? כל המידע נמצא רק בטלפון הזה.")) backup();
-    } else if (c) { load(); render(); }
+    } else render();
   }
   else if (a === "savesettings") { if (commit(() => { const before = DB.settings.counter || "", after = $("#sCnt").value.trim().slice(0, 120); if (before !== after) logEvent("settings", `שם הסופר: "${before}" ← "${after}"`); DB.settings.business = $("#sBus").value.trim().slice(0, 120); DB.settings.branch = $("#sBr").value.trim().slice(0, 120); DB.settings.counter = $("#sCnt").value.trim().slice(0, 120); })) { toast("נשמר"); render(); } }
   else if (a === "loadcat") $("#fCat").click();
   else if (a === "catapply") applyCatalog();
   else if (a === "catcancel") { catMap = null; render(); }
-  else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.") && commit(() => logEvent("catalog-clear", CAT ? `${CAT.fname}: ${CAT.rows.length} מוצרים` : ""))) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else CAT = old; } }
+  else if (a === "clearcat") { if (confirm("להסיר את קטלוג הקופה? הספירות נשארות.") && commit(() => logEvent("catalog-clear", CAT ? `${CAT.fname}: ${CAT.rows.length} מוצרים` : ""))) { const old = CAT; CAT = null; if (saveCat()) { IDX = new Map(); render(); } else { CAT = old; commit(() => DB.events.pop()); } } }
   else if (a === "backup") { if (backup()) toast("הגיבוי נשמר"); render(); }
   else if (a === "restore") $("#fBak").click();
   else if (a === "wipe") {
+    if (brokenRaw || hasBroken()) return toast("קודם הורד את המידע הפגום ומחק את העותק שלו (במסך ההגדרות), ורק אז מוחקים הכל."); // damaged data is never thrown away quietly
     const w = prompt('כדי למחוק את כל הספירות, הקטלוג וההגדרות, הקלד את המילה "מחק":'); if (!w || w.trim() !== "מחק") return;
     if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-מחיקה-${today()}.json`)) return toast("המחיקה בוטלה, כי הגיבוי לא נשמר.");
     const n = Object.keys(DB.lines).length, by = DB.settings.counter || "";
@@ -572,6 +584,19 @@ addEventListener("storage", e => { if (e.key === DBKEY || e.key === CATKEY) { lo
 try { load(); route(); try { sessionStorage.removeItem("neeman-inventory-reloaded"); } catch (e) {} }
 catch (e) { console.error(e); fatal("התוכנה לא נפתחה."); }
 /* a new version was saved on the phone: offer to switch to it (never in the middle of typing a quantity on its own) */
-if ("serviceWorker" in navigator && navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener("controllerchange", () => { updateReady = true; if (!CARD) render(); });
-/* offline: the files are kept on the phone (sw.js) */
-if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
+/* offline: the files are kept on the phone (sw.js). A new version waits until the person taps "רענן עכשיו" */
+let swReg = null, switching = false;
+function watchUpdate(reg) {
+  swReg = reg;
+  const ready = () => { if (reg.waiting && navigator.serviceWorker.controller) { updateReady = true; if (!CARD) render(); } };
+  ready();
+  reg.addEventListener("updatefound", () => { const w = reg.installing; if (w) w.addEventListener("statechange", () => { if (w.state === "installed") ready(); }); });
+}
+function switchVersion() {
+  if (swReg && swReg.waiting) { switching = true; swReg.waiting.postMessage("skipWaiting"); setTimeout(() => location.reload(), 3000); }
+  else location.reload();
+}
+if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (switching) location.reload(); });
+  navigator.serviceWorker.register("sw.js").then(watchUpdate).catch(() => {});
+}

@@ -1,10 +1,25 @@
 /* עבודה בלי קליטה: כל קבצי התוכנה נשמרים בטלפון בגרסה אחת, ומוגשים מהעותק השמור (מהר, וגם בקליטה חלשה או בלי קליטה).
-   כל הקבצים מאותה גרסה, כך שלעולם לא נפתח קובץ חדש עם קובץ ישן.
-   עדכון: CACHE הוא טביעת האצבע של כל הקבצים (node tools/stamp.js). כשמשהו משתנה, הדפדפן מוריד את sw.js החדש,
-   שומר את כל הקבצים מחדש בגרסה החדשה, והדף מציג "יש גרסה חדשה" עם כפתור לרענון. */
-const CACHE = "neeman-inventory-00bafe0ec330";
-const FILES = ["./", "index.html", "style.css", "app.js", "logic.js", "manifest.json", "icon-192.png", "icon-512.png", "lib/xlsx.full.min.js", "lib/jspdf.umd.min.js", "lib/zxing.min.js", "fonts/heebo-hebrew.woff2", "fonts/heebo-latin.woff2"];
-self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: "reload" })))).then(() => self.skipWaiting())); });
+   CACHE ו-HASHES נכתבים ב-node tools/stamp.js. בהתקנה כל קובץ נבדק מול הטביעה שלו: אם השרת הגיש קובץ מגרסה אחרת,
+   ההתקנה נכשלת והדפדפן ינסה שוב אחר כך. הגרסה החדשה לא נכנסת לבד: הדף מציג "יש גרסה חדשה", ורק בלחיצה על "רענן עכשיו"
+   היא נכנסת והדף נטען מחדש. כך דף פתוח לעולם לא מקבל קובץ מגרסה אחרת (גם לא קובץ שנטען מאוחר, כמו ספריית המצלמה). */
+const CACHE = "neeman-inventory-e529a8f23410";
+const HASHES = {"index.html":"2c0d902cb5d1f4d02c40e2c6a3cfff6ca46b17913c2c4913782b90b3473e5b3f","style.css":"1271a29c57f76e9ee9b1d19ecbddbc2beb85f237c69c832fff7bf4700d0c31de","app.js":"b79852dd28849cd7322689080c0f260fc205fe4535b11f0668a3f8451999be01","logic.js":"b544d19f9d983bfa66bfe235b1f5e2f8ee931d8fbfaef76333b8cdbe14959eed","manifest.json":"11e0199e1bc241be6754acdb81f0a88104e910d9d0afb92302c98a215f62eba0","icon-192.png":"cd988c4c9ee51ae5280fd13ff71b1481837808e2cd94fe2e68bd105ca9a39b73","icon-512.png":"e5cdfd3cdebadbfae41916a5dbffb73b441c05609644734851dd4e35b2e462d9","lib/xlsx.full.min.js":"cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41","lib/jspdf.umd.min.js":"e6551fcdc32f09d6853b2c5126d18d01d9447e0da618a41a11ebeee0f6c20d54","lib/zxing.min.js":"3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6","fonts/heebo-hebrew.woff2":"f1f7cfaef59431c7b391df81fb05520273303840bbe917213a2ab9f41b839675","fonts/heebo-latin.woff2":"50dae2e12dae22c920388023e35aaebcd1e1d27bbe915c83d64210377e083e60"};
+const FILES = Object.keys(HASHES);
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+self.addEventListener("install", e => {
+  e.waitUntil((async () => {
+    const got = await Promise.all(FILES.map(async f => {
+      const res = await fetch(new Request(f, { cache: "reload" }));
+      if (!res.ok) throw new Error("missing " + f);
+      const body = await res.clone().arrayBuffer();
+      if (hex(await crypto.subtle.digest("SHA-256", body)) !== HASHES[f]) throw new Error("other version " + f);
+      return [f, res];
+    }));
+    const c = await caches.open(CACHE);
+    await Promise.all(got.map(([f, res]) => c.put(f, res)));
+  })().catch(async err => { await caches.delete(CACHE); throw err; }));
+});
+self.addEventListener("message", e => { if (e.data === "skipWaiting") self.skipWaiting(); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith("neeman-inventory-") && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", e => {
   const r = e.request; if (r.method !== "GET") return;
