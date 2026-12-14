@@ -62,5 +62,7 @@ table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px
 .switch input{width:22px;height:22px}
 /* small helpers instead of style="" (the CSP allows no inline style) */
 .f1{flex:1}.f2{flex:2}.m0{margin:0}.mt8{margin-top:8px}.fs17{font-size:17px}.fs18{font-size:18px}
+.why{flex:0 0 46%;display:flex;flex-direction:column;gap:6px;min-width:0;font-weight:600}
+.why select,.why input{min-height:44px;padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);font-weight:400;font-size:16px;width:100%}
 .errline{color:var(--bad);margin:0;min-height:1.2em}
 .fatal{padding:20px;font-size:18px;line-height:1.6}

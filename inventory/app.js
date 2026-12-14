@@ -15,8 +15,8 @@ function fatal(msg, reloadOnce) {
 /* the app must not run inside another site's frame (clickjacking) */
 if (window.top !== window.self) { document.documentElement.innerHTML = ""; throw new Error("framed"); }
 /* app.js and logic.js must come from the same version (the phone keeps both); otherwise stop with a clear message instead of a blank screen */
-if (!window.LOGIC || LOGIC.API !== 3) { fatal("התוכנה באמצע עדכון.", true); throw new Error("version"); }
-const { MAX_QTY, dropped, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows } = LOGIC;
+if (!window.LOGIC || LOGIC.API !== 5) { fatal("התוכנה באמצע עדכון.", true); throw new Error("version"); }
+const { MAX_QTY, dropped, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows, MISSING_REASONS, MISSING_DEFAULT, MISSING_OTHER, MISSING_NOTE_MAX, missingList, missingState, MISSING_HIDDEN_MSG, putMissing } = LOGIC;
 const $ = (s, r = document) => r.querySelector(s);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const TZ = "Asia/Jerusalem";
@@ -74,10 +74,22 @@ const linesOf = cid => Object.values(DB.lines).filter(l => l.countId === cid);
 try { navigator.storage?.persist?.(); } catch (e) {}
 
 /* the app open in two windows: the last one to save would erase the other's lines */
-let otherWindow = false, updateReady = false, staleVersion = false;
+let otherWindow = false, updateReady = false, staleVersion = false, pendingRender = false;
+/* a redraw from a background event (another window, a new version) must never erase unsaved work: wait until nothing is open or typed */
+function renderSoon() { if (busy()) pendingRender = true; else render(); }
+function flushRender() { setTimeout(() => { if (pendingRender && !busy()) render(); }, 0); }
+["input", "change", "focusout", "click"].forEach(t => document.addEventListener(t, flushRender));
+const OW_NOTE = `<div class="note bad" id="ow">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>`;
 try {
   const bc = new BroadcastChannel("neeman-inventory");
-  const mark = v => { if (otherWindow !== v) { otherWindow = v; render(); } };
+  const mark = v => {
+    if (otherWindow === v) return;
+    otherWindow = v;
+    if (busy()) { // no redraw: show or hide the warning in place
+      pendingRender = true;
+      if (v) { if (!$("#ow")) $("#view")?.insertAdjacentHTML("afterbegin", OW_NOTE); } else $("#ow")?.remove();
+    } else render();
+  };
   bc.onmessage = e => { if (e.data === "hello") { bc.postMessage("here"); mark(true); } else if (e.data === "here") mark(true); else if (e.data === "bye") mark(false); };
   bc.postMessage("hello");
   addEventListener("pagehide", () => { try { bc.postMessage("bye"); } catch (e) {} });
@@ -93,12 +105,29 @@ function route() {
 }
 addEventListener("hashchange", route);
 function go(v) { if (location.hash !== "#" + v) location.hash = v; else route(); }
+/* the person is in the middle of something that a reload would erase: an open card, the catalog column mapping, the camera,
+   or details typed in the settings and not saved yet */
+function settingsDirty() { // compared with what was drawn (defaultValue), not with DB.settings: another window may have saved newer details
+  return ["#sBus", "#sBr", "#sCnt"].some(id => { const e = $(id); return !!e && e.value.trim() !== (e.defaultValue || "").trim(); });
+}
+/* a reason note typed in "לא נספרו" and not saved yet (the change event comes only when the field is left), or a search typed in #q */
+function typedNotSaved() {
+  const q = $("#q"); if (q && q.value.trim() !== (q.defaultValue || "").trim()) return true;
+  return [...document.querySelectorAll("[data-rn]")].some(e => !e.hidden && e.value.trim() !== (e.defaultValue || "").trim());
+}
+const typing = () => settingsDirty() || typedNotSaved(); // what a redraw of the screen would erase
+const busy = () => !!(CARD || catMap || scanStop || typing());
+const staleNote = () => `<div class="note bad" id="stale">התוכנה עודכנה בחלון אחר. סיים ולחץ רענן עכשיו<div class="mt8 row"><button class="btn mini" data-a="reload">רענן עכשיו</button></div></div>`;
+/* another window switched to a new version while this one is busy: say so without redrawing (a redraw would erase what was typed) */
+const updNote = () => `<div class="note" id="upd">יש גרסה חדשה של התוכנה.<div class="mt8 row"><button class="btn mini" data-a="reload">רענן עכשיו</button></div></div>`;
+function markStale() { staleVersion = true; $("#upd")?.remove(); if (!$("#stale")) $("#view")?.insertAdjacentHTML("afterbegin", staleNote()); }
 function render() {
-  if (staleVersion && !CARD) { location.reload(); return; } // another window switched to a new version
+  pendingRender = false;
+  if (staleVersion && !busy()) { location.reload(); return; } // another window switched to a new version, and nothing is open here
   const s = DB.settings; $("#hdr").textContent = [s.business, s.branch].filter(Boolean).join(" · ");
   const top = (loadProblem ? `<div class="note bad">${esc(loadProblem)}${brokenRaw ? `<div class="mt8 row"><button class="btn mini" data-a="dlbroken">הורד את המידע הפגום</button></div>` : ""}</div>` : "") + (otherWindow ? `<div class="note bad">התוכנה פתוחה גם בחלון או בלשונית אחרת. סגור אחד מהם, אחרת שורות עלולות להימחק.</div>` : "");
-  const upd = updateReady ? `<div class="note">יש גרסה חדשה של התוכנה.<div class="mt8 row"><button class="btn mini" data-a="reload">רענן עכשיו</button></div></div>` : "";
-  $("#view").innerHTML = upd + top + ({ count: vCount, list: vList, summary: vSummary, setup: vSetup })[view]();
+  const upd = updateReady ? updNote() : "";
+  $("#view").innerHTML = (staleVersion ? staleNote() : upd) + top + ({ count: vCount, list: vList, summary: vSummary, setup: vSetup })[view]();
   after[view]?.();
 }
 const after = {};
@@ -219,7 +248,9 @@ function drawCard() {
   // the first field gets the cursor, unless the person already started typing in the card (fast typing would lose its Enter)
   setTimeout(() => { if (bg.contains(document.activeElement)) return; (bg.querySelector("#cardName") && !C.name ? bg.querySelector("#cardName") : qty).focus(); }, 30);
 }
-function closeCard() { CARD = null; $(".modal-bg")?.remove(); render(); }
+/* the search that opened the card is finished (used or cancelled): it is not typing that a redraw would erase */
+function clearSearchBox() { const q = $("#q"); if (q) { q.value = ""; q.defaultValue = ""; } SC.q = ""; }
+function closeCard() { CARD = null; $(".modal-bg")?.remove(); clearSearchBox(); render(); }
 function saveCard() {
   const C = CARD; if (!C) return; const c = openCount(); if (!c) return closeCard();
   const err = m => { const e = $("#cardErr"); if (e) e.textContent = m; };
@@ -232,25 +263,34 @@ function saveCard() {
   const base = cur || { id: C.key, countId: c.id, code: C.code, name: C.name, isNew: !!C.isNew, first: now, by: DB.settings.counter || "" };
   const line = applyQty(base, q, cur ? C.mode : "set", now);
   if (!(line.qty < MAX_QTY)) return err("הכמות גדולה מדי.");
-  if (!commit(() => { DB.lines[C.key] = line; })) return err(brokenRaw ? "לא נשמר: קודם הורד את המידע הפגום (בראש המסך)." : "לא נשמר: " + FULL_MSG);
+  // a product that is counted is no longer "not counted": its reason is dropped (no error when there was none)
+  if (!commit(() => {
+    DB.lines[C.key] = line;
+    if (c.missing) { // also the catalog's own spelling of this code (12 digits, leading zeros...): the same lookup the scan uses
+      setMissing(c, C.code, MISSING_DEFAULT);
+      if (CAT) { const r = lookup(IDX, C.code); if (r.i >= 0 && CAT.rows[r.i]) setMissing(c, CAT.rows[r.i].code, MISSING_DEFAULT); }
+    }
+  })) return err(brokenRaw ? "לא נשמר: קודם הורד את המידע הפגום (בראש המסך)." : "לא נשמר: " + FULL_MSG);
   toast(`נשמר: ${line.name || line.code} – ${fmtQty(line.qty)}`);
   try { navigator.vibrate?.(40); } catch (e) {}
   const again = fromCamera && DB.settings.continuous && !C.edit;
-  CARD = null; $(".modal-bg")?.remove(); fromCamera = false; render();
+  CARD = null; $(".modal-bg")?.remove(); fromCamera = false; clearSearchBox(); render();
   if (again) setTimeout(scCam, 250);
 }
 
 /* camera: BarcodeDetector where the browser has it, otherwise the ZXing library (kept next to the app, works offline) */
 let scanStop = null;
 async function scCam() {
-  if (staleVersion) { location.reload(); return; } // the camera library would come from the new version
+  if (staleVersion) { if (busy()) markStale(); else location.reload(); return; } // the camera library would come from the new version
   if (scanStop || !openCount()) return;
   const bg = document.createElement("div"); bg.className = "modal-bg";
   bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="camTitle"><div class="row between"><h2 id="camTitle">סרוק ברקוד</h2><button class="btn" data-x>סגור</button></div><video class="scvideo" playsinline muted autoplay></video><p class="small muted" id="scHint" role="status">כוון את המצלמה אל הברקוד</p></div>`;
   document.body.append(bg); trapFocus(bg); const video = bg.querySelector("video"); let stopped = false, stream = null, reader = null;
   const stop = () => { stopped = true; try { stream?.getTracks().forEach(t => t.stop()); } catch (e) {} try { reader?.reset(); } catch (e) {} bg.remove(); scanStop = null; };
-  scanStop = stop; bg.addEventListener("click", e => { if (e.target === bg || e.target.closest("[data-x]")) { stop(); $("#q")?.focus(); } });
-  bg.addEventListener("keydown", e => { if (e.key === "Escape") { stop(); $("#q")?.focus(); } });
+  scanStop = stop;
+  const closeCam = () => { stop(); if (staleVersion) render(); else $("#q")?.focus(); }; // closed by the person: if another window updated meanwhile, reload now
+  bg.addEventListener("click", e => { if (e.target === bg || e.target.closest("[data-x]")) closeCam(); });
+  bg.addEventListener("keydown", e => { if (e.key === "Escape") closeCam(); });
   const found = code => { if (stopped || !code) return; try { navigator.vibrate?.(60); } catch (e) {} stop(); fromCamera = true; handleInput(code); };
   const fail = m => { const h = bg.querySelector("#scHint"); if (h) h.textContent = m; };
   try {
@@ -295,6 +335,36 @@ after.list = () => {
 
 /* ---------- SUMMARY ---------- */
 let viewCountId = null;
+const MISSING_SCREEN = 200; // rows shown on the screen; the rest is in the file
+/* sets the reason of one product in a count (the count keeps no field at all when no reason differs from the default) */
+function setMissing(c, code, reason, note) { const m = putMissing(c.missing, code, reason, note); if (Object.keys(m).length) c.missing = m; else delete c.missing; }
+/* catalog products that were not counted, with a reason each. Only while the count is open can a reason be changed. */
+function missingPanel(c, L, closed) {
+  const st = missingState(c, CAT);
+  if (st === "hidden") return `<div class="panel" id="missing-hidden"><h3>לא נספרו</h3><div class="note warn">${esc(MISSING_HIDDEN_MSG)}.</div></div>`;
+  if (st !== "show") return "";
+  const M = missingList(CAT.rows, L, c.missing, IDX);
+  if (!M.length) return "";
+  const row = r => {
+    const nm = r.name || r.code;
+    return `<div class="li"><div class="nm"><b>${esc(r.name || "(בלי שם)")}</b><span class="code">${esc(r.code)}</span></div>` + (closed ? `<div class="why">${esc(r.label)}</div>`
+      : `<div class="why"><select class="in" data-rs="${esc(r.code)}" data-c="${esc(c.id)}" aria-label="${esc("סיבה: " + nm)}">${MISSING_REASONS.map(x => `<option value="${esc(x)}" ${x === r.reason ? "selected" : ""}>${esc(x)}</option>`).join("")}</select><input class="in" data-rn="${esc(r.code)}" maxlength="${MISSING_NOTE_MAX}" placeholder="פרט (עד ${MISSING_NOTE_MAX} תווים)" aria-label="${esc("פירוט הסיבה: " + nm)}" value="${esc(r.note)}" ${r.reason === MISSING_OTHER ? "" : "hidden"}></div>`) + `</div>`;
+  };
+  return `<div class="panel" id="missing"><h3>לא נספרו (${M.length.toLocaleString("he-IL")})</h3>
+    <p class="m0 small muted">${closed ? "הסיבות נשמרו עם הספירה ואי אפשר לשנות אותן." : `מוצרים מהקטלוג שעוד לא נספרו. אם לא נספרו, הסיבה היא "${MISSING_DEFAULT}", אפשר לשנות אותה עד סגירת הספירה.`}</p>
+    <div class="list">${M.slice(0, MISSING_SCREEN).map(row).join("")}</div>
+    ${M.length > MISSING_SCREEN ? `<p class="m0 small muted">ועוד ${(M.length - MISSING_SCREEN).toLocaleString("he-IL")}, הכל בקובץ</p>` : ""}</div>`;
+}
+/* the person changed a reason (or its note): saved at once, on an open count only */
+function saveReason(t) {
+  const li = t.closest(".li"), sel = li && li.querySelector("[data-rs]"), note = li && li.querySelector("[data-rn]"); if (!sel || !note) return;
+  const c = DB.counts[sel.dataset.c];
+  note.hidden = sel.value !== MISSING_OTHER;
+  if (!c || c.status !== "open" || !MISSING_REASONS.includes(sel.value)) return render();
+  if (!commit(() => { setMissing(DB.counts[c.id], sel.dataset.rs, sel.value, note.value); })) return render();
+  note.defaultValue = note.value; // saved: it no longer counts as typed-and-not-saved
+  if (staleVersion) render(); // another window updated meanwhile: now that the note is saved, switch to the new version
+}
 function vSummary() {
   const c = (viewCountId && DB.counts[viewCountId]) || openCount() || Object.values(DB.counts).filter(x => x.status === "closed").sort((a, b) => b.closedAt - a.closedAt)[0];
   if (!c) return `<div class="panel"><h2>סיכום</h2><p class="muted">עוד אין ספירות.</p></div>`;
@@ -308,9 +378,10 @@ function vSummary() {
     <label class="fld">סדר השורות בקובץ<select id="pSort" class="in"><option value="name" ${DB.settings.pdfSort === "name" ? "selected" : ""}>לפי שם המוצר</option><option value="scan" ${DB.settings.pdfSort === "scan" ? "selected" : ""}>לפי סדר הסריקה</option></select></label>
     <button class="btn primary big" data-a="pdf" data-c="${esc(c.id)}">הורד PDF</button>
     ${canShareFiles() ? `<button class="btn big" data-a="sharepdf" data-c="${esc(c.id)}">שתף PDF (וואטסאפ ועוד)</button>` : ""}
-    <div class="row"><button class="f1 btn" data-a="xlsx" data-c="${esc(c.id)}">הורד אקסל</button>${CAT && CAT.rows.length ? `<button class="f1 btn" data-a="missing" data-c="${esc(c.id)}">אקסל של מה שלא נספר</button>` : ""}</div>
+    <div class="row"><button class="f1 btn" data-a="xlsx" data-c="${esc(c.id)}">הורד אקסל</button>${missingState(c, CAT) === "show" ? `<button class="f1 btn" data-a="missing" data-c="${esc(c.id)}">אקסל של מה שלא נספר</button>` : ""}</div>
     ${closed ? `<div class="note">הספירה סגורה ואי אפשר לשנות אותה.</div><button class="btn danger" data-a="delcount" data-c="${esc(c.id)}">מחק את הספירה הזו</button>` : `<button class="btn danger" data-a="close" data-c="${esc(c.id)}">סגור ספירה</button><p class="m0 small muted">אחרי סגירה אי אפשר לשנות כמויות. הספירה נשמרת ואפשר להוריד אותה שוב.</p>`}
   </div>
+  ${missingPanel(c, L, closed)}
   ${closed && L.length ? `<div class="panel"><h3>השורות</h3>${linesList(sortLines(L, "name"), true)}</div>` : ""}`;
 }
 after.summary = () => {
@@ -326,7 +397,7 @@ const safeName = s => String(s || "").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s
 /* sheets: [[name, rows], ...] */
 function saveXlsx(filename, sheets) {
   const wb = XLSX.utils.book_new(); wb.Workbook = { Views: [{ RTL: true }] };
-  for (const [name, rows] of sheets) { const ws = XLSX.utils.aoa_to_sheet(rows); ws["!cols"] = (rows[0] || []).map((_, i) => ({ wch: i === 1 ? 40 : 18 })); XLSX.utils.book_append_sheet(wb, ws, name); }
+  for (const [name, rows] of sheets) { const ws = XLSX.utils.aoa_to_sheet(rows); ws["!cols"] = (rows[0] || []).map((_, i) => ({ wch: i === 1 ? 40 : name === "לא נספרו" && i === 2 ? 36 : 18 })); XLSX.utils.book_append_sheet(wb, ws, name); }
   download(new Blob([XLSX.write(wb, { type: "array", bookType: "xlsx" })], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), filename);
 }
 function countXlsx(c) {
@@ -340,21 +411,33 @@ function countXlsx(c) {
   for (const e of DB.events || []) log.push(["", "", fmtDate(e.at), EV[e.type] || e.type, e.detail + (e.by ? " (" + e.by + ")" : "")]);
   const del = [["מק\"ט", "שם המוצר", "כמות לפני המחיקה", "נמחק ב", "על ידי"]];
   for (const x of (DB.deleted || []).filter(x => x.line.countId === c.id)) del.push([x.line.code, x.line.name, x.line.qty, fmtDate(x.at), x.by]);
-  saveXlsx(`ספירת-מלאי-${safeName(c.branch || c.name)}-${today()}.xlsx`, [["ספירה", rows], ["שינויים", log], ["נמחקו", del]]);
+  const sheets = [["ספירה", rows], ["שינויים", log], ["נמחקו", del]];
+  const st = missingState(c, CAT), M = st === "show" ? missingList(CAT.rows, L, c.missing, IDX) : []; // no catalog or everything counted: no such sheet
+  if (M.length) sheets.push(["לא נספרו", missingRows(M)]);
+  else if (st === "hidden") sheets.push(["לא נספרו", [[MISSING_HIDDEN_MSG]]]); // a closed count whose catalog was replaced: the message, not a list
+  saveXlsx(`ספירת-מלאי-${safeName(c.branch || c.name)}-${today()}.xlsx`, sheets);
 }
+const missingRows = M => [["מק\"ט", "שם המוצר", "סיבה"]].concat(M.map(r => [r.code, r.name, r.label]));
 function missingXlsx(c) {
-  const M = notCounted(CAT.rows, linesOf(c.id));
+  if (!CAT || !CAT.rows.length) { toast("אין קטלוג טעון."); return render(); } // the catalog was removed after the screen was drawn
+  if (missingState(c, CAT) !== "show") { toast(MISSING_HIDDEN_MSG + "."); return render(); }
+  const M = missingList(CAT.rows, linesOf(c.id), c.missing, IDX);
   if (!M.length) return toast("כל המוצרים בקטלוג נספרו.");
-  saveXlsx(`לא-נספרו-${safeName(c.branch || c.name)}-${today()}.xlsx`, [["לא נספרו", [["מק\"ט", "שם המוצר"]].concat(M.map(r => [r.code, r.name]))]]);
+  saveXlsx(`לא-נספרו-${safeName(c.branch || c.name)}-${today()}.xlsx`, [["לא נספרו", missingRows(M)]]);
 }
 
 /* ---------- PDF: every page is drawn on a canvas (the browser writes Hebrew right to left correctly), then placed in the PDF as an image ---------- */
-const PDF = { W: 1240, H: 1754, M: 70, per: 40, rowH: 30, top: 300, scale: 0.8 }; // drawn at 1240 wide, stored at 0.8 of that (about 120 dots per inch) to keep the file small
+const PDF = { W: 1240, H: 1754, M: 70, per: 40, rowH: 30, top: 300, scale: 0.8, maxMissing: 3000 }; // drawn at 1240 wide, stored at 0.8 of that (about 120 dots per inch) to keep the file small
 const TESTING = /[?&]test=1\b/.test(location.search);
 async function countPdf(c) {
   if (!window.jspdf) throw new Error("jspdf");
   try { await Promise.all([document.fonts.load('700 24px "Heebo"', "אבג"), document.fonts.load('400 22px "Heebo"', "אבג 123")]); await document.fonts.ready; } catch (e) {}
   const L = sortLines(linesOf(c.id), DB.settings.pdfSort), T = totals(L), pages = paginate(L, PDF.per);
+  // after the main table: the catalog products that were not counted (never without a catalog, never when everything was counted), at most 3000 rows
+  const mst = missingState(c, CAT), M = mst === "show" ? missingList(CAT.rows, L, c.missing, IDX) : [], shown = M.slice(0, PDF.maxMissing);
+  const missPages = shown.length ? paginate(shown, PDF.per) : [], total = pages.length + missPages.length;
+  const specs = pages.map((rows, i) => ({ miss: false, rows, last: i === pages.length - 1 })).concat(missPages.map((rows, i) => ({ miss: true, rows, last: i === missPages.length - 1 })));
+  const rec = TESTING ? (countPdf.texts = []) : null; // kept only for the browser test: every text drawn, with its page number
   const doc = new jspdf.jsPDF({ unit: "mm", format: "a4", orientation: "portrait", compress: true });
   const cv = document.createElement("canvas"); cv.width = Math.round(PDF.W * PDF.scale); cv.height = Math.round(PDF.H * PDF.scale); const x = cv.getContext("2d");
   const F = (w, s) => `${w} ${s}px "Heebo", Arial, sans-serif`;
@@ -362,38 +445,45 @@ async function countPdf(c) {
   // columns from the right: # | code | name | qty
   const colNo = R, colCode = R - 90, colName = R - 380, colQty = Lx + 150, nameMax = colName - colQty - 30;
   const s = DB.settings, printed = fmtDate(Date.now());
-  let rowNo = 0;
-  for (let pi = 0; pi < pages.length; pi++) {
-    const page = pages[pi];
+  const colReason = Lx + 270, reasonMax = 260, missNameMax = colName - colReason - 30; // the "not counted" table: # | code | name | reason
+  let rowNo = 0, missNo = 0;
+  for (let pi = 0; pi < specs.length; pi++) {
+    const sp = specs[pi], page = sp.rows, miss = sp.miss;
+    const ft = (t, px, py) => { if (rec) rec.push({ page: pi, text: String(t) }); x.fillText(t, px, py); };
     x.setTransform(PDF.scale, 0, 0, PDF.scale, 0, 0); x.fillStyle = "#fff"; x.fillRect(0, 0, PDF.W, PDF.H);
     x.fillStyle = "#111"; x.direction = "rtl"; x.textAlign = "right"; x.textBaseline = "alphabetic";
-    x.font = F(700, 46); x.fillText("ספירת מלאי", R, 120);
+    x.font = F(700, 46); ft(miss ? "לא נספרו" : "ספירת מלאי", R, 120);
     x.font = F(400, 24);
-    x.fillText(fitText([s.business, c.branch ? "סניף " + c.branch : ""].filter(Boolean).join(" · ") || " ", R - Lx, t => x.measureText(t).width), R, 165);
-    x.fillText(fitText(`${c.name} · התחילה ${fmtDate(c.startedAt)}${c.status === "closed" ? " · נסגרה " + fmtDate(c.closedAt) : ""}`, R - Lx, t => x.measureText(t).width), R, 200);
-    x.fillText(fitText(`${c.counter ? "סופר: " + c.counter + " · " : ""}הודפס ${printed}`, R - Lx, t => x.measureText(t).width), R, 235);
+    ft(fitText([s.business, c.branch ? "סניף " + c.branch : ""].filter(Boolean).join(" · ") || " ", R - Lx, t => x.measureText(t).width), R, 165);
+    ft(fitText(`${c.name} · התחילה ${fmtDate(c.startedAt)}${c.status === "closed" ? " · נסגרה " + fmtDate(c.closedAt) : ""}`, R - Lx, t => x.measureText(t).width), R, 200);
+    ft(fitText(`${c.counter ? "סופר: " + c.counter + " · " : ""}הודפס ${printed}`, R - Lx, t => x.measureText(t).width), R, 235);
     const hy = PDF.top; x.fillStyle = "#e8ece7"; x.fillRect(Lx, hy - 30, R - Lx, 40); x.fillStyle = "#111"; x.font = F(700, 22);
-    x.fillText("#", colNo - 10, hy); x.fillText("מק\"ט", colCode, hy); x.fillText("שם המוצר", colName, hy); x.textAlign = "left"; x.fillText("כמות", Lx + 10, hy); x.textAlign = "right";
+    ft("#", colNo - 10, hy); ft("מק\"ט", colCode, hy); ft("שם המוצר", colName, hy);
+    if (miss) ft("סיבה", colReason, hy); else { x.textAlign = "left"; ft("כמות", Lx + 10, hy); x.textAlign = "right"; }
     x.font = F(400, 22); let hasNew = false;
-    if (!page.length) { x.fillText("לא נספרו מוצרים בספירה הזו.", R, hy + 60); }
+    if (!page.length) { ft("לא נספרו מוצרים בספירה הזו.", R, hy + 60); }
     page.forEach((l, i) => {
-      const y = hy + 10 + (i + 1) * PDF.rowH + 8; rowNo++;
+      const y = hy + 10 + (i + 1) * PDF.rowH + 8; const no = miss ? ++missNo : ++rowNo;
       if (i % 2) { x.fillStyle = "#f4f6f3"; x.fillRect(Lx, y - PDF.rowH + 8, R - Lx, PDF.rowH); x.fillStyle = "#111"; }
-      x.direction = "ltr"; x.textAlign = "right"; x.fillText(String(rowNo), colNo - 10, y); x.fillText(fitText(l.code, 270, t => x.measureText(t).width), colCode, y);
-      x.direction = "rtl"; x.fillText(fitText((l.isNew ? "* " : "") + (l.name || "(בלי שם)"), nameMax, t => x.measureText(t).width), colName, y);
-      x.direction = "ltr"; x.textAlign = "left"; x.font = F(700, 22); x.fillText(fmtQty(l.qty), Lx + 10, y); x.font = F(400, 22); x.textAlign = "right"; x.direction = "rtl";
+      x.direction = "ltr"; x.textAlign = "right"; ft(String(no), colNo - 10, y); ft(fitText(l.code, 270, t => x.measureText(t).width), colCode, y);
+      x.direction = "rtl";
+      if (miss) { ft(fitText(l.name || "(בלי שם)", missNameMax, t => x.measureText(t).width), colName, y); ft(fitText(l.label, reasonMax, t => x.measureText(t).width), colReason, y); return; }
+      ft(fitText((l.isNew ? "* " : "") + (l.name || "(בלי שם)"), nameMax, t => x.measureText(t).width), colName, y);
+      x.direction = "ltr"; x.textAlign = "left"; x.font = F(700, 22); ft(fmtQty(l.qty), Lx + 10, y); x.font = F(400, 22); x.textAlign = "right"; x.direction = "rtl";
       if (l.isNew) hasNew = true;
     });
     x.strokeStyle = "#999"; x.lineWidth = 1; x.beginPath(); x.moveTo(Lx, hy + 10 + PDF.per * PDF.rowH + 14); x.lineTo(R, hy + 10 + PDF.per * PDF.rowH + 14); x.stroke();
-    if (pi === pages.length - 1) { x.font = F(700, 26); x.fillText(`סך הכול: ${T.items.toLocaleString("he-IL")} מוצרים, סך הכמויות ${fmtQty(T.units)}`, R, 1610); x.font = F(400, 22); }
-    if (hasNew) x.fillText("* מוצר שלא נמצא בקטלוג הקופה", R, 1650);
-    x.textAlign = "center"; x.fillText(`עמוד ${pi + 1} מתוך ${pages.length}`, PDF.W / 2, 1705); x.textAlign = "right";
+    if (sp.last && !miss) { x.font = F(700, 26); ft(`סך הכול: ${T.items.toLocaleString("he-IL")} מוצרים, סך הכמויות ${fmtQty(T.units)}`, R, 1610); x.font = F(400, 22); }
+    if (sp.last && miss && M.length > shown.length) { x.font = F(700, 26); ft(`ועוד ${M.length - shown.length} מוצרים, הרשימה המלאה באקסל`, R, 1610); x.font = F(400, 22); }
+    if (hasNew) ft("* מוצר שלא נמצא בקטלוג הקופה", R, 1650);
+    if (sp.last && !miss && mst === "hidden") ft(fitText(MISSING_HIDDEN_MSG, R - Lx, t => x.measureText(t).width), R, 1678); // the count is a closed report: no list from a different catalog
+    x.textAlign = "center"; ft(`עמוד ${pi + 1} מתוך ${total}`, PDF.W / 2, 1705); x.textAlign = "right";
     if (pi) doc.addPage("a4", "portrait");
     const img = cv.toDataURL("image/jpeg", 0.6); if (!pi && TESTING) countPdf.firstPage = img; // kept only for the browser test
     doc.addImage(img, "JPEG", 0, 0, 210, 297, undefined, "FAST");
     if (pi % 10 === 9) await new Promise(r => setTimeout(r, 0)); // a big count: let the phone breathe between pages
   }
-  return { blob: doc.output("blob"), filename: `ספירת-מלאי-${safeName(c.branch || c.name)}-${today()}.pdf`, pages: pages.length };
+  return { blob: doc.output("blob"), filename: `ספירת-מלאי-${safeName(c.branch || c.name)}-${today()}.pdf`, pages: total };
 }
 
 /* ---------- SETUP ---------- */
@@ -499,7 +589,8 @@ async function restore(file) {
   if (file.size > MAX_BAK_BYTES) return toast("הקובץ גדול מדי לגיבוי של ספירת מלאי.");
   let v = null; try { v = validateBackup(JSON.parse(await file.text())); } catch (e) {}
   if (!v) return toast("זה לא קובץ גיבוי תקין של ספירת מלאי. שום דבר לא השתנה.");
-  if (!confirm("השחזור מחליף את כל המידע שבטלפון הזה במידע מהגיבוי. לפני כן יורד גיבוי של המצב הנוכחי. להמשיך?")) return;
+  const lost = dropped(v.stats); // pieces of the file that did not pass the check: said before, and after
+  if (!confirm("השחזור מחליף את כל המידע שבטלפון הזה במידע מהגיבוי. לפני כן יורד גיבוי של המצב הנוכחי." + (lost ? ` ${lost} פריטים פגומים בקובץ לא ישוחזרו.` : "") + " להמשיך?")) return;
   if ((Object.keys(DB.lines).length || CAT) && !backup(`גיבוי-לפני-שחזור-${today()}.json`)) return toast("השחזור בוטל, כי הגיבוי של המצב הנוכחי לא נשמר.");
   const oldDB = DB, oldCAT = CAT;
   const keepEvents = oldDB.events || []; // what happened on this phone stays on record, also after a restore
@@ -507,7 +598,7 @@ async function restore(file) {
   const seen = new Set(); DB.events = (DB.events || []).concat(keepEvents).filter(e => { const k = e.type + e.at + e.detail; if (seen.has(k)) return false; seen.add(k); return true; }).sort((p, q) => p.at - q.at).slice(-499);
   logEvent("restore", `${file.name}: ${Object.keys(DB.counts).length} ספירות, ${Object.keys(DB.lines).length} שורות`);
   if (!save() || !saveCat()) { DB = oldDB; CAT = oldCAT; save(); saveCat(); return toast("השחזור לא הצליח (אין מקום בזיכרון). המידע הקודם נשאר."); }
-  IDX = CAT ? buildIndex(CAT.rows) : new Map(); loadProblem = ""; toast("השחזור הושלם"); go("count");
+  IDX = CAT ? buildIndex(CAT.rows) : new Map(); loadProblem = ""; toast(lost ? `השחזור הושלם. ${lost} פריטים פגומים בקובץ לא שוחזרו.` : "השחזור הושלם"); go("count");
 }
 
 /* ---------- actions ---------- */
@@ -549,17 +640,22 @@ document.addEventListener("click", async e => {
     } catch (err) { console.error(err); toast("לא הצלחתי ליצור PDF."); }
     b.disabled = false; b.textContent = t;
   }
-  else if (a === "xlsx") { const c = DB.counts[b.dataset.c]; if (c) countXlsx(c); }
-  else if (a === "missing") { const c = DB.counts[b.dataset.c]; if (c) missingXlsx(c); }
+  else if (a === "xlsx" || a === "missing") {
+    // building a big file takes a moment: the button is off until it is done, so a second tap cannot download a second file
+    const c = DB.counts[b.dataset.c]; if (!c || b.disabled) return; b.disabled = true; const t = b.textContent; b.textContent = "מכין את הקובץ…";
+    await new Promise(r => setTimeout(r, 30)); // let the phone draw the button first
+    try { if (a === "xlsx") countXlsx(c); else missingXlsx(c); } catch (err) { console.error(err); toast("לא הצלחתי ליצור את הקובץ."); }
+    b.disabled = false; b.textContent = t;
+  }
   else if (a === "close") {
     const c = DB.counts[b.dataset.c];
     if (!c || !confirm(`לסגור את "${c.name}"? אחרי סגירה אי אפשר לשנות כמויות.`)) return;
-    if (commit(() => { c.status = "closed"; c.closedAt = Date.now(); })) {
+    if (commit(() => { c.status = "closed"; c.closedAt = Date.now(); c.catAt = CAT ? CAT.at : 0; })) { // catAt: which catalog the "not counted" list belongs to
       viewCountId = c.id; toast("הספירה נסגרה"); render();
       if (confirm("להוריד עכשיו גיבוי? כל המידע נמצא רק בטלפון הזה.")) backup();
     } else render();
   }
-  else if (a === "savesettings") { if (commit(() => { const before = DB.settings.counter || "", after = $("#sCnt").value.trim().slice(0, 120); if (before !== after) logEvent("settings", `שם הסופר: "${before}" ← "${after}"`); DB.settings.business = $("#sBus").value.trim().slice(0, 120); DB.settings.branch = $("#sBr").value.trim().slice(0, 120); DB.settings.counter = $("#sCnt").value.trim().slice(0, 120); })) { toast("נשמר"); render(); } }
+  else if (a === "savesettings") { if (commit(() => { const before = DB.settings.counter || "", after = $("#sCnt").value.trim().slice(0, 120); if (before !== after) logEvent("settings", `שם הסופר: "${before}" ← "${after}"`); DB.settings.business = $("#sBus").value.trim().slice(0, 120); DB.settings.branch = $("#sBr").value.trim().slice(0, 120); DB.settings.counter = $("#sCnt").value.trim().slice(0, 120); })) { ["#sBus", "#sBr", "#sCnt"].forEach(id => { const e = $(id); if (e) e.defaultValue = e.value; }); /* saved: no longer typed-and-not-saved */ toast("נשמר"); render(); } }
   else if (a === "loadcat") $("#fCat").click();
   else if (a === "catapply") applyCatalog();
   else if (a === "catcancel") { catMap = null; render(); }
@@ -579,11 +675,14 @@ document.addEventListener("click", async e => {
 });
 document.addEventListener("keydown", e => { if (e.target.id === "q" && e.key === "Enter") { e.preventDefault(); handleInput(e.target.value); } });
 document.addEventListener("input", e => { if (e.target.id === "q") SC.q = e.target.value; });
-document.addEventListener("change", e => { if (e.target.id === "cont") { const v = e.target.checked; if (!commit(() => { DB.settings.continuous = v; })) e.target.checked = !v; } });
+document.addEventListener("change", e => {
+  if (e.target.id === "cont") { const v = e.target.checked; if (!commit(() => { DB.settings.continuous = v; })) e.target.checked = !v; }
+  else if (e.target.matches("[data-rs],[data-rn]")) saveReason(e.target);
+});
 $("#fCat").addEventListener("change", e => { const f = e.target.files[0]; e.target.value = ""; if (f) readCatFile(f); });
 $("#fBak").addEventListener("change", e => { const f = e.target.files[0]; e.target.value = ""; if (f) restore(f); });
 /* another window saved: reload, and keep an open card pointing at the stored line */
-addEventListener("storage", e => { if (e.key === DBKEY || e.key === CATKEY) { load(); if (CARD) CARD.ex = DB.lines[CARD.key] || null; else render(); } });
+addEventListener("storage", e => { if (e.key === DBKEY || e.key === CATKEY) { load(); if (CARD) CARD.ex = DB.lines[CARD.key] || null; else renderSoon(); } });
 
 try { load(); route(); try { sessionStorage.removeItem("neeman-inventory-reloaded"); } catch (e) {} }
 catch (e) { console.error(e); fatal("התוכנה לא נפתחה."); }
@@ -592,7 +691,7 @@ catch (e) { console.error(e); fatal("התוכנה לא נפתחה."); }
 let swReg = null, switching = false;
 function watchUpdate(reg) {
   swReg = reg;
-  const ready = () => { if (reg.waiting && navigator.serviceWorker.controller) { updateReady = true; if (!CARD) render(); } };
+  const ready = () => { if (reg.waiting && navigator.serviceWorker.controller) { updateReady = true; if (busy()) { pendingRender = true; if (!staleVersion && !$("#upd") && !$("#stale")) $("#view")?.insertAdjacentHTML("afterbegin", updNote()); } else render(); } };
   ready();
   reg.addEventListener("updatefound", () => { const w = reg.installing; if (w) w.addEventListener("statechange", () => { if (w.state === "installed") ready(); }); });
 }
@@ -601,9 +700,9 @@ function switchVersion() {
   else location.reload();
 }
 if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
-  // a new version came in from another window: this one reloads as soon as no card is open (an open card is finished first), so it never mixes files
+  // a new version came in from another window: this one reloads as soon as nothing is open (a card, the catalog mapping, the camera, unsaved details), so it never mixes files
   // (the very first install also takes control of the page, but there is no other version then: nothing to do)
   const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener("controllerchange", () => { if (switching) location.reload(); else if (hadController) { if (!CARD) location.reload(); else staleVersion = true; } });
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (switching) location.reload(); else if (hadController) { if (busy()) markStale(); else location.reload(); } });
   navigator.serviceWorker.register("sw.js").then(watchUpdate).catch(() => {});
 }

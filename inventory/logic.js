@@ -45,7 +45,7 @@ var LOGIC = (function () {
   /* key of a count line: encodeURIComponent never makes two different codes collide */
   const MAX_QTY = 1e7; // a line's quantity is always below this, also after "add"
   const EVENT_TYPES = ["restore", "catalog", "catalog-clear", "count-delete", "wipe", "broken-delete", "settings"];
-  const API = 3; // app.js checks it: an app.js and a logic.js from different versions never run together
+  const API = 5; // app.js checks it: an app.js and a logic.js from different versions never run together
   const lineKey = (cid, code) => cid + "__" + encodeURIComponent(String(code));
   /* quantity typed by the worker: a number >= 0 (decimals allowed for weighed goods), else null */
   function parseQty(v) {
@@ -76,8 +76,13 @@ var LOGIC = (function () {
     return a;
   }
   function totals(lines) { let units = 0, isNew = 0; for (const l of lines) { units += +l.qty || 0; if (l.isNew) isNew++; } return { items: lines.length, units: Math.round(units * 1000) / 1000, isNew }; }
-  /* catalog rows the count did not reach */
-  function notCounted(rows, lines) { const done = new Set(lines.map(l => String(l.code))); return rows.filter(r => !done.has(String(r.code))); }
+  /* catalog rows the count did not reach. A line is matched to a row with the same lookup the scan uses (12/13/14 digits, leading zeros),
+     and what was counted is marked by the row's position, never by comparing code text. idx = buildIndex(rows) may be passed in. */
+  function notCounted(rows, lines, idx) {
+    const ix = idx || buildIndex(rows), done = new Set();
+    for (const l of lines) { const r = lookup(ix, l.code); if (r.i >= 0) done.add(r.i); }
+    return rows.filter((_, i) => !done.has(i));
+  }
   /* the register's catalog file: header row + columns, rows -> [{code, name}] */
   const CAT_FIELDS = { code: ["קוד פריט", "ברקוד", "barcode", "item code", "מק\"ט", "מקט", "קוד"], name: ["תיאור", "תאור", "description", "שם", "פריט"] };
   function guessCols(head, F) {
@@ -118,23 +123,71 @@ var LOGIC = (function () {
   const num = x => typeof x === "number" && isFinite(x) ? x : null;
   const SAFE_ID = /^[\w\-.%~]{1,200}$/;
   const BAD_KEY = new Set(["__proto__", "constructor", "prototype"]);
+
+  /* why a catalog product was not counted: stored in the count itself, c.missing = { [code]: { reason, note } }.
+     No entry means the default reason. The note exists only for "אחר" (other). */
+  const MISSING_DEFAULT = "אין במלאי", MISSING_OTHER = "אחר", MISSING_NOTE_MAX = 60;
+  const MISSING_REASONS = [MISSING_DEFAULT, "לא נמצא", "פג תוקף או הושמד", MISSING_OTHER];
+  /* control characters and direction marks/overrides (LRM, RLM, U+202A-U+202E, U+2066-U+2069) cannot stay in a note: they could flip how it reads */
+  const cleanNote = x => str(x, MISSING_NOTE_MAX).replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩]+/g, " ").trim();
+  /* from outside (backup file, stored data): only closed-list reasons, short notes, codes of up to 40 characters, nothing else.
+     -> { out, droppedN }: droppedN = entries that were thrown away (so the caller can say so) */
+  function cleanMissing(m) {
+    const out = {}; if (!isObj(m)) return { out, droppedN: 0 };
+    let n = 0, total = 0;
+    for (const [k, e] of Object.entries(m)) {
+      total++;
+      if (!k || k.length > 40 || BAD_KEY.has(k) || !isObj(e) || !MISSING_REASONS.includes(e.reason)) continue;
+      if (++n > 200000) { n--; continue; }
+      out[k] = { reason: e.reason, note: e.reason === MISSING_OTHER ? cleanNote(e.note) : "" };
+    }
+    return { out, droppedN: total - n };
+  }
+  /* a new copy of the reasons with one product's reason set. The default reason is not stored (the entry is removed). */
+  function putMissing(missing, code, reason, note) {
+    const out = cleanMissing(missing).out, k = String(code ?? "");
+    if (!k || k.length > 40 || BAD_KEY.has(k) || !MISSING_REASONS.includes(reason)) return out;
+    if (reason === MISSING_DEFAULT) delete out[k]; else out[k] = { reason, note: reason === MISSING_OTHER ? cleanNote(note) : "" };
+    return out;
+  }
+  const reasonLabel = (reason, note) => reason === MISSING_OTHER && note ? MISSING_OTHER + ": " + note : reason;
+  /* the catalog products the count did not reach, each with its reason: [{ code, name, reason, note, label }] */
+  function missingList(rows, lines, missing, idx) {
+    const m = isObj(missing) ? missing : {};
+    return notCounted(rows, lines, idx).map(r => {
+      const e = Object.prototype.hasOwnProperty.call(m, r.code) && isObj(m[r.code]) && MISSING_REASONS.includes(m[r.code].reason) ? m[r.code] : null;
+      const reason = e ? e.reason : MISSING_DEFAULT, note = e && reason === MISSING_OTHER ? cleanNote(e.note) : "";
+      return { code: r.code, name: r.name, reason, note, label: reasonLabel(reason, note) };
+    });
+  }
+  /* the "not counted" list of a count: "show", "none" (nothing to say) or "hidden". A closed count is a report: its list was worked out from the
+     catalog that was loaded when it closed (c.catAt = that catalog's time). With another catalog, or none, the list is not shown (and not guessed). */
+  const MISSING_HIDDEN_MSG = "הקטלוג הוחלף אחרי סגירת הספירה, ולכן אין רשימת לא נספרו";
+  function missingState(c, cat) {
+    const has = !!(cat && Array.isArray(cat.rows) && cat.rows.length);
+    if (!c || c.status !== "closed") return has ? "show" : "none";
+    if (!has) return c.catAt ? "hidden" : "none";
+    return cat.at === c.catAt ? "show" : "hidden";
+  }
   function validateBackup(d) {
     if (!isObj(d) || d.app !== "neeman-inventory" || !isObj(d.db) || !isObj(d.db.counts) || !isObj(d.db.lines)) return null;
     const out = { settings: {}, counts: Object.create(null), lines: Object.create(null), deleted: [] };
     const st = isObj(d.db.settings) ? d.db.settings : {};
     out.settings = { business: str(st.business, 120), branch: str(st.branch, 120), counter: str(st.counter, 120), continuous: st.continuous === true, pdfSort: st.pdfSort === "scan" ? "scan" : "name", lastBackupAt: num(st.lastBackupAt) || 0 };
-    let open = 0;
+    let open = 0, missDropped = 0;
     for (const [k, c] of Object.entries(d.db.counts)) {
       if (!isObj(c) || BAD_KEY.has(k) || !SAFE_ID.test(k) || c.id !== k || typeof c.name !== "string" || !["open", "closed"].includes(c.status) || num(c.startedAt) == null) continue;
       if (c.status === "open" && open++) continue; // one open count at most
-      out.counts[k] = { id: k, name: str(c.name, 200), branch: str(c.branch, 120), counter: str(c.counter, 120), startedAt: c.startedAt, status: c.status, ...(c.status === "closed" ? { closedAt: num(c.closedAt) || c.startedAt } : {}) };
+      const cm = cleanMissing(c.missing), miss = cm.out; // an older backup has none: then there is no field at all
+      missDropped += cm.droppedN;
+      out.counts[k] = { id: k, name: str(c.name, 200), branch: str(c.branch, 120), counter: str(c.counter, 120), startedAt: c.startedAt, status: c.status, ...(c.status === "closed" ? { closedAt: num(c.closedAt) || c.startedAt, catAt: num(c.catAt) || 0 } : {}), ...(Object.keys(miss).length ? { missing: miss } : {}) };
     }
     // a line is stored under lineKey(countId, code) and nowhere else. Older versions built the key differently:
     // such a line moves to its new key, and two lines of the same product are joined into one (quantities added).
     const okLine = l => isObj(l) && typeof l.countId === "string" && !!out.counts[l.countId] && typeof l.code === "string" && l.code.length > 0 && l.code.length <= 40 && num(l.qty) != null && l.qty >= 0 && l.qty < MAX_QTY;
     const cleanLog = log => (Array.isArray(log) ? log : []).filter(x => isObj(x) && num(x.qty) != null).slice(-20).map(x => ({ qty: x.qty, mode: x.mode === "add" ? "add" : "set", at: num(x.at) || 0 }));
     const cleanLine = l => ({ id: lineKey(l.countId, l.code), countId: l.countId, code: l.code, name: str(l.name, 200), isNew: l.isNew === true, qty: l.qty, first: num(l.first) || 0, at: num(l.at) || 0, by: str(l.by, 120), log: cleanLog(l.log) });
-    const stats = { lines: 0, linesKept: 0, merged: 0, counts: Object.keys(d.db.counts).length, countsKept: Object.keys(out.counts).length, catRows: 0, catKept: 0 };
+    const stats = { lines: 0, linesKept: 0, merged: 0, counts: Object.keys(d.db.counts).length, countsKept: Object.keys(out.counts).length, catRows: 0, catKept: 0, missDropped };
     for (const l of Object.values(d.db.lines)) {
       stats.lines++;
       if (!okLine(l)) continue;
@@ -150,15 +203,16 @@ var LOGIC = (function () {
     let cat = null;
     if (isObj(d.cat) && Array.isArray(d.cat.rows) && d.cat.rows.length <= 200000) {
       stats.catRows = d.cat.rows.length;
-      const rows = d.cat.rows.filter(r => isObj(r) && typeof r.code === "string" && r.code && r.code.length <= 40).map(r => ({ code: r.code, name: str(r.name, 200) }));
+      const seen = new Set(); // the same code twice would show the product twice (catalogRows filters them too); the repeats count as removed
+      const rows = d.cat.rows.filter(r => isObj(r) && typeof r.code === "string" && r.code && r.code.length <= 40 && !seen.has(r.code) && seen.add(r.code)).map(r => ({ code: r.code, name: str(r.name, 200) }));
       stats.catKept = rows.length;
       if (rows.length) cat = { fname: str(d.cat.fname, 200), at: num(d.cat.at) || 0, rows };
     }
     return { db: { settings: out.settings, counts: Object.assign({}, out.counts), lines: Object.assign({}, out.lines), deleted: out.deleted, events }, cat, stats };
   }
   /* how many lines, counts or catalog rows the check removed (joined duplicates are not "removed") */
-  const dropped = s => (s.lines - s.linesKept) + (s.counts - s.countsKept) + (s.catRows - s.catKept);
+  const dropped = s => (s.lines - s.linesKept) + (s.counts - s.countsKept) + (s.catRows - s.catKept) + (s.missDropped || 0);
 
-  return { API, MAX_QTY, EVENT_TYPES, dropped, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
+  return { API, MISSING_REASONS, MISSING_DEFAULT, MISSING_OTHER, MISSING_NOTE_MAX, missingList, missingState, MISSING_HIDDEN_MSG, putMissing, cleanMissing, MAX_QTY, EVENT_TYPES, dropped, matchTokens, looksLikeCode, lineKey, pickCell, validateBackup, esc, norm, digits, barcodeForms, buildIndex, lookup, searchNames, parseQty, applyQty, fmtQty, paginate, fitText, sortLines, totals, notCounted, CAT_FIELDS, guessCols, guessHeader, catalogRows };
 })();
 if (typeof module !== "undefined") module.exports = LOGIC;
